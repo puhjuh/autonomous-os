@@ -33,6 +33,7 @@ from typing import Optional
 
 from hal.i18n import DEFAULT_FILLERS_BY_LANG
 from hal.presets import DEFAULT_LANG
+from hal.drivers.voice.quiet_replies import speech_suppressed
 
 logger = logging.getLogger("hal.voice.backchannel")
 
@@ -181,7 +182,7 @@ class Backchannel:
         if not self._session_is_current(session_epoch):
             logger.info("Backchannel skipped: originating STT session ended before playback")
             return
-        if _state._speaker_muted:
+        if _state._speaker_muted or speech_suppressed():
             return
         tts = self._tts
         if tts is None or tts._backend is None or not tts._backend.available or tts._sd is None:

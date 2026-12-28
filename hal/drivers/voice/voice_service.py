@@ -15,10 +15,12 @@ speaker decoration, and OS server event sender.
 """
 
 import logging
+import os
 import re
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from difflib import SequenceMatcher
 from typing import Optional
@@ -33,6 +35,7 @@ from hal.realtime.utils import pcm16_bytes_to_float32, resample_float32
 from hal.drivers.voice._internal import config as voice_cfg
 from hal.drivers.voice._internal.audio_dsp import resample_to_stt, rms
 from hal.drivers.voice._internal.audio_recorder import ArecordStream
+from hal.drivers.voice._internal.entry_gap import EntryGap
 from hal.drivers.voice._internal.realtime_turn import (
     ROUTE_NOISE_DROPPED,
     ROUTE_NOT_STARTED,
@@ -50,14 +53,23 @@ from hal.drivers.voice._internal.sensing_sender import SensingSender
 from hal.drivers.voice._internal.session_finalize import finalize_session
 from hal.drivers.voice._internal.speaker_decorate import (
     SpeakerDecorator,
+    _EXACT_VIDEO_CALLS,
     merge_stt_hypothesis,
     merge_wake_words,
 )
 from hal.drivers.voice._internal.turn_dispatch import dispatch_turn
 from hal.drivers.voice._internal.vad_filters import SileroVADFilter, WebRTCVADFilter
 from hal.drivers.voice._internal.wakeword_focus import WakeWordFocus
+from hal.drivers.voice._internal.wake_direction import (is_exact_lampy_call, publish as publish_wake_direction,
+                                                        publish_local_wake)
+from hal.drivers.voice._internal.video_interrupt import FinalVideoStop, interrupt_video
 from hal.drivers.voice import aec
 from hal.drivers.voice.backchannel import Backchannel
+from hal.drivers.voice.dev_transcript import TranscriptPreview
+from hal.drivers.voice.tuner_command import route as route_tuner
+from hal.drivers.voice.dev_waveform import WaveformPreview
+from hal.drivers.voice.dev_vad_stats import VadDiagnostics
+from hal.drivers.voice.dev_wake_ready import WakeReady, is_bare_wake
 from hal.drivers.voice.stt import STTProvider
 
 logger = logging.getLogger("hal.voice")
@@ -65,6 +77,39 @@ logger = logging.getLogger("hal.voice")
 # Below this difflib ratio, a SHORTER final is a new turn, not a correction.
 # (~0.05–0.10 unrelated vs ~0.74–0.88 self-correction; 0.5 splits them cleanly.)
 _TRANSCRIPT_MIN_SIMILARITY = 0.5
+
+# A bare wake gets a shorter explicit waiting window. Other conversation
+# follow-up grants keep the owner's configured timeout.
+_BARE_WAKE_WAIT_SECONDS = 6.0
+
+
+def _stt_start_diagnostic(session, callback, diagnostics, result, done):
+    """Count connection outcomes and always release the capture worker."""
+    try:
+        result[0] = session.start(callback)
+        if not result[0]:
+            diagnostics.add('stt_connect_failures')
+    except Exception:
+        result[0] = False
+        diagnostics.add('stt_connect_exceptions')
+        logger.warning("STT connection worker failed")
+    finally:
+        # Publish the result before waking the capture thread. A failed worker
+        # must release pre-buffering so a later utterance can retry.
+        done.set()
+
+
+def _discard_wake_only_activity(wake_only, started, enabled, realtime):
+    """A bare wake can never commit a pre-existing realtime activity."""
+    if not wake_only or not started:
+        return started
+    if enabled:
+        try:
+            realtime.discard_open_activity("wake-only")
+        except Exception:
+            logger.warning("Realtime wake-only activity discard failed")
+    # Even if discard fails, do not commit this as a user request.
+    return False
 
 
 def _is_normal_ws_close(error: Exception) -> bool:
@@ -146,6 +191,20 @@ class VoiceService:
         # so an empty transcript still owes the user an answer.
         self._barge_pending = False
         self._listening = False
+        self._capture_id = None
+        self._capture_addressed = False
+        self._capture_status_lock = threading.Lock()
+        self.dev_transcript = TranscriptPreview()
+        self.dev_waveform = WaveformPreview()
+        self.dev_vad = VadDiagnostics()
+        self._local_wake = None
+        self._local_wake_video = None
+        self._local_wake_lock = threading.RLock()
+        self._local_wake_focus_owner = None
+        self._local_wake_capture_owner = None
+        self._local_wake_last = 0.0
+        self._local_wake_quiet_until = 0.0
+        self.wake_ready = WakeReady(timeout=hal_config.WAKEWORD_FOLLOWUP_TIMEOUT_S)
         # Latest mic frame RMS (int16 scale) + capture timestamp — published by
         # the capture loops below, read by GET /voice/mic-level for the web VU
         # meter. Plain float writes are atomic under the GIL, no lock needed.
@@ -345,9 +404,11 @@ class VoiceService:
 
     def set_wake_words(self, words: list) -> None:
         """Update wake word list at runtime (called when agent is renamed)."""
-        self._decorator.set_wake_words(
-            merge_wake_words(self._device_wake_words, words)
-        )
+        with self._local_wake_lock:
+            self.invalidate_local_wake()
+            self._decorator.set_wake_words(
+                merge_wake_words(self._device_wake_words, words)
+            )
 
     @staticmethod
     def _set_emotion_local(emotion: str) -> None:
@@ -375,6 +436,62 @@ class VoiceService:
         return self._listening
 
     @property
+    def capture_status(self) -> tuple[Optional[str], bool]:
+        """Atomically expose only the current capture ID and its authorization."""
+        with self._capture_status_lock:
+            return (self._capture_id, self._capture_addressed) if self._listening else (None, False)
+
+    @property
+    def wake_ready_id(self) -> Optional[str]:
+        """Only a rearmed, still-focused bare wake is ready for a follow-up."""
+        ready_id = self.wake_ready.snapshot()
+        if not ready_id:
+            return None
+        if not self._running or not self._wakeword_focus.is_active():
+            # Focus may change while this status read is in flight; never
+            # invalidate a newer capture's readiness using an old snapshot.
+            self.wake_ready.cancel(ready_id)
+            return None
+        return ready_id if self.wake_ready.snapshot() == ready_id else None
+
+    @property
+    def wake_ready_countdown(self):
+        """Remaining actual wake-only authorization and its initial duration."""
+        ready_id = self.wake_ready_id
+        if not ready_id:
+            return None
+        value = self.wake_ready.countdown(ready_id, self._wakeword_focus.remaining())
+        if not value or self.wake_ready_id != ready_id:
+            return None
+        return ready_id, value[0], value[1]
+
+    def _capture_begin(self, capture_id: str, addressed: bool) -> None:
+        with self._capture_status_lock:
+            self._capture_id = capture_id
+            self._capture_addressed = addressed
+            self._listening = True
+
+    def _capture_authorize(self, capture_id: str) -> None:
+        with self._capture_status_lock:
+            if self._listening and self._capture_id == capture_id:
+                self._capture_addressed = True
+
+    def _capture_deauthorize(self, capture_id: str) -> bool:
+        """Remove only this capture's local authorization, never a newer one."""
+        with self._capture_status_lock:
+            if not self._listening or self._capture_id != capture_id:
+                return False
+            self._capture_addressed = False
+            return True
+
+    def _capture_end(self, capture_id: str) -> None:
+        with self._capture_status_lock:
+            if self._capture_id == capture_id:
+                self._listening = False
+                self._capture_id = None
+                self._capture_addressed = False
+
+    @property
     def last_transcript_ts(self) -> float:
         """Unix ts of the last non-empty STT transcript (partial or final).
         0.0 until someone has spoken. See _last_transcript_ts above."""
@@ -392,6 +509,119 @@ class VoiceService:
             return 0.0
         return self._mic_level
 
+    def _local_wake_allowed(self):
+        """Never feed or authorize keyword spotting during private/self audio."""
+        if not self._running or not hal_config.WAKEWORD_ENABLED:
+            return False
+        try:
+            from hal import app_state
+            from hal.routes.voice import _voice_cue_lock
+            now = time.monotonic()
+            if _voice_cue_lock.locked():
+                self._local_wake_quiet_until = now + .4
+                return False
+            if now < self._local_wake_quiet_until:
+                return False
+            missing = object()
+            mic_muted = getattr(app_state, '_mic_muted', missing)
+            hw_muted = getattr(app_state, '_hw_mic_switch_muted', missing)
+            sleeping = getattr(app_state, '_sleeping', missing)
+            emotion = getattr(app_state, '_current_emotion', missing)
+            if (mic_muted is not False or sleeping is not False
+                    or (hw_muted is not False and hw_muted is not None)
+                    or emotion is missing):
+                return False
+            # The fixed detector must not survive an identity rename to a
+            # different assistant. Both configured names must still be live.
+            phrases = set(self._decorator._normalized_wake_phrases())
+            video = getattr(self, '_local_wake_video', None)
+            if not {'lampy', 'hey lampy'}.issubset(phrases) or not video or not video.allowed():
+                return False
+            return not (
+                emotion == presets.EMO_THINKING
+                or self._tts_is_speaking() or self._music_is_playing()
+                or self._backchannel.self_audio_active
+                or self._wakeword_focus.is_active()
+            )
+        except Exception:
+            return False
+
+    def _local_wake_reset(self):
+        detector = getattr(self, '_local_wake', None)
+        if detector:
+            detector.reset()
+
+    def invalidate_local_wake(self, revoke_focus=True):
+        """Synchronously invalidate local audio and, for privacy, its own grant.
+
+        The conditional focus generation protects a newer independent button or
+        wake grant from being cleared by an older local-wake cancellation.
+        """
+        lock = getattr(self, '_local_wake_lock', None)
+        if lock is None:
+            return
+        with lock:
+            self._local_wake_reset()
+            owner = getattr(self, '_local_wake_capture_owner', None)
+            if owner:
+                capture_id, text_hit, confirmed = owner
+                if (not text_hit.is_set() and not confirmed.is_set()
+                        and not self._wakeword_focus.is_active()):
+                    self._capture_deauthorize(capture_id)
+                self._local_wake_capture_owner = None
+            video = getattr(self, '_local_wake_video', None)
+            if video:
+                video.invalidate()
+            if revoke_focus and self._local_wake_focus_owner:
+                generation, capture_id = self._local_wake_focus_owner
+                self._wakeword_focus.clear_if_generation(generation)
+                self.wake_ready.cancel(capture_id)
+                self._local_wake_focus_owner = None
+
+    def _local_wake_token(self):
+        detector = getattr(self, '_local_wake', None)
+        return (detector, detector.token()) if detector else None
+
+    def _commit_local_wake(self, token, focus_generation, capture_id):
+        """Atomically claim a local-only ready grant, unless invalidated."""
+        with self._local_wake_lock:
+            if token is None or self._local_wake_token() != token or not self._local_wake_allowed():
+                return False
+            if not self._wakeword_focus.replace_if_generation(focus_generation, _BARE_WAKE_WAIT_SECONDS):
+                return False
+            generation = focus_generation + 1
+            if not self.wake_ready.prepare(capture_id):
+                self._wakeword_focus.clear_if_generation(generation)
+                return False
+            self._local_wake_focus_owner = (generation, capture_id)
+            return True
+
+    def _local_wake_feed(self, data, rate, overflowed=False):
+        detector = getattr(self, '_local_wake', None)
+        if not detector:
+            return None
+        if not self._local_wake_allowed() or overflowed:
+            detector.reset()
+            return None
+        return detector.feed(data, rate)
+
+    def _local_wake_consume(self, minimum_sequence=0):
+        detector = getattr(self, '_local_wake', None)
+        if not detector:
+            return False
+        if not self._local_wake_allowed():
+            detector.reset()
+            return False
+        if not detector.consume(minimum_sequence):
+            return False
+        now = time.monotonic()
+        # Ignore duplicate overlapping labels; an active focus has its own
+        # established speech path and must not receive a second wake event.
+        if now - self._local_wake_last < 2.0 or self._wakeword_focus.is_active():
+            return False
+        self._local_wake_last = now
+        return True
+
     def start(self):
         if self._running:
             return
@@ -404,12 +634,31 @@ class VoiceService:
             )
             return
         self._running = True
+        from pathlib import Path
+        marker = Path.home() / '.local/state/lamp/local-wake-enabled'
+        model_dir = os.environ.get('HAL_LOCAL_WAKE_MODEL_DIR', '').strip()
+        if not model_dir:
+            model_dir = str(Path.home() / '.local/share/lamp/local-wake-model')
+        if marker.is_file():
+            try:
+                from hal.drivers.voice._internal.local_wake import LocalWake, VideoEligibility
+                from hal.routes.display import video_status
+                self._local_wake_video = VideoEligibility(video_status)
+                self._local_wake = LocalWake(model_dir)
+            except Exception:
+                if self._local_wake_video:
+                    self._local_wake_video.close()
+                self._local_wake_video = None
+                self._local_wake = None
+                logger.warning('Local wake unavailable; existing wake detection remains active')
         self._thread = threading.Thread(target=self._loop, daemon=True, name="voice")
         self._thread.start()
         logger.info("VoiceService started (local VAD + %s)", self._stt.name)
 
     def stop(self):
         self._running = False
+        self.invalidate_local_wake()
+        self.wake_ready.clear()
         if hal_config.REALTIME_ENABLED:
             # realtime.stop() calls _context.summarize_device_memory() +
             # summarize_realtime_memory() which fire LLM requests — an
@@ -433,6 +682,12 @@ class VoiceService:
         if self._thread:
             self._thread.join(timeout=5)
             self._thread = None
+        detector, self._local_wake = getattr(self, '_local_wake', None), None
+        video, self._local_wake_video = getattr(self, '_local_wake_video', None), None
+        if detector:
+            detector.close()
+        if video:
+            video.close()
         logger.info("VoiceService stopped")
 
     # ------------------------------------------------------------------
@@ -908,12 +1163,16 @@ class VoiceService:
         reopen latency (no clipped first words after a push-to-talk cue)."""
         speech_start = None
         speech_pre_buffer = []  # frames buffered during holdoff period
+        entry_gap = None
+        speech_history = []  # snapshot before the first threshold-crossing frame
+        speech_local_sequence = 0
+        self._local_wake_reset()
         # Sized for the barge-in path, which needs far more history than an
         # ordinary turn (see BARGE_IN_PRE_ROLL_FRAMES). The ordinary path trims
         # back to PRE_ROLL_FRAMES where it consumes this, so widening the buffer
         # does not lengthen normal turns.
         lookback = deque(
-            maxlen=max(
+            maxlen=1 + max(
                 voice_cfg.PRE_ROLL_FRAMES,
                 voice_cfg.BARGE_IN_PRE_ROLL_FRAMES
                 if voice_cfg.BARGE_IN_ENABLED
@@ -945,6 +1204,7 @@ class VoiceService:
 
             # --- TTS/music active ---
             if tts_or_music:
+                self._local_wake_reset()
                 if not voice_cfg.WARM_MIC:
                     # Legacy: yield the mic — return so _loop closes the stream
                     # and reopens it after playback (arecord reopen latency).
@@ -968,6 +1228,16 @@ class VoiceService:
                     drain_raw = 0
                     draining = True
                 data, overflowed = mic.read(frame_size)  # raises if arecord dies
+                if overflowed:
+                    # Missing drain audio invalidates both the echo lookback
+                    # and any pending forced-open barge-in.
+                    lookback.clear()
+                    self._silero_reset_state()
+                    barge_hits = 0
+                    drain_run = 0
+                    barged = False
+                    force_open = False
+                    continue
                 # Rolling pre-roll over the whole drain, not just the frames
                 # that fired. The interrupting word starts BEFORE the detector
                 # can react — BARGE_IN_WARM_FRAMES is 128ms on its own — so
@@ -977,8 +1247,7 @@ class VoiceService:
                 # PRE_ROLL_FRAMES, so this is a rolling window, and the
                 # natural-end path below still clears it: echo never survives
                 # into the next turn's pre-roll.
-                if not overflowed:
-                    lookback.append(data)
+                lookback.append(data)
                 if barged:
                     continue
                 # Barge-in. Only with cancellation actually running: raw speaker
@@ -1165,6 +1434,19 @@ class VoiceService:
 
             data, overflowed = mic.read(frame_size)
             if overflowed:
+                self._local_wake_reset()
+                # A missing mic frame breaks continuity: never join the audio
+                # before and after it into a single entry or model context.
+                if speech_start is not None:
+                    self.dev_vad.add('holdoff_resets')
+                speech_start = None
+                speech_pre_buffer = []
+                speech_history = []
+                entry_gap = None
+                force_open = False
+                barged = False
+                lookback.clear()
+                self._silero_reset_state()
                 continue
 
             # Re-check after blocking read — music/TTS may have started during mic.read
@@ -1181,6 +1463,8 @@ class VoiceService:
             # progress is abandoned: a cue only fires after the partial stalled,
             # so there is no user utterance to clip here.
             if self._backchannel.self_audio_active:
+                self._local_wake_reset()
+                self.dev_vad.add('self_audio_frames')
                 if not bc_muting:
                     bc_muting = True
                     logger.info("Backchannel cue in the room — VAD muted until it decays")
@@ -1197,8 +1481,42 @@ class VoiceService:
                 self._silero_reset_state()
                 logger.info("Backchannel cue decayed — VAD resumed")
 
-            # Append to lookback for pre-roll.
+            # Feed local wake from the same guarded stream, before VAD can
+            # reject quiet or fragmented speech. The model never owns a mic.
+            local_sequence = self._local_wake_feed(data, device_rate)
             lookback.append(data)
+            if self._local_wake_consume():
+                # Keep the wake audio bounded and use the normal capture/ready
+                # lifecycle. An unconfirmed transcript will never be dispatched.
+                # Do not expand cloud-bound room audio: at most the original
+                # ordinary pre-roll is sent after a local-only wake.
+                local_history = (list(lookback)[-voice_cfg.PRE_ROLL_FRAMES:]
+                                 if voice_cfg.PRE_ROLL_FRAMES > 0 else [])
+                local_pre = [resample_to_stt(f, device_rate, voice_cfg.STT_RATE, self._np)
+                             for f in local_history]
+                self.dev_vad.add('session_attempts')
+                self._stream_session(mic, frame_size, device_rate,
+                    preconnected_session=keepalive_session,
+                    speech_pre_buffer=local_pre, local_wake_triggered=True,
+                    local_min_sequence=local_sequence or 0)
+                keepalive_session = None
+                speech_start, speech_pre_buffer, speech_history, entry_gap = None, [], [], None
+                force_open = False
+                lookback.clear()
+                self._silero_reset_state()
+                self._local_wake_reset()
+                time.sleep(voice_cfg.SESSION_COOLDOWN_S)
+                from hal import app_state as _ready_state
+                self.wake_ready.arm(
+                    self._running and self._wakeword_focus.is_active()
+                    and not self._tts_is_speaking() and not self._music_is_playing()
+                    and not getattr(_ready_state, '_mic_muted', False)
+                    and not getattr(_ready_state, '_hw_mic_switch_muted', False)
+                    and not getattr(_ready_state, '_sleeping', False)
+                    and getattr(_ready_state, '_current_emotion', None) != presets.EMO_THINKING,
+                    focus_remaining=self._wakeword_focus.remaining(),
+                )
+                continue
 
             # Keep the pre-connected STT WS warm: ping every STT_KEEPALIVE_PING_S
             # while idle (speech not started) so the server doesn't idle-close it
@@ -1216,12 +1534,42 @@ class VoiceService:
             self._mic_level = energy
             self._mic_level_ts = time.time()
 
-            if force_open or (
-                energy >= voice_cfg.RMS_THRESHOLD
-                and self._webrtcvad_is_speech(data, device_rate)
-            ):
+            self.dev_vad.add('frames')
+            above_threshold = energy >= voice_cfg.RMS_THRESHOLD
+            if above_threshold:
+                self.dev_vad.add('above_threshold')
+            webrtc_speech = False
+            if not force_open and above_threshold:
+                self.dev_vad.add('webrtc_checks')
+                webrtc_speech = self._webrtcvad_is_speech(data, device_rate)
+                if webrtc_speech:
+                    self.dev_vad.add('webrtc_passes')
+            if force_open or (above_threshold and webrtc_speech):
+                frame_seconds = len(data) / device_rate
+                if speech_start is not None and not force_open and not entry_gap.voice(frame_seconds):
+                    self.dev_vad.add('holdoff_resets')
+                    speech_start = None
+                    speech_pre_buffer = []
+                    speech_history = []
+                    self._silero_reset_state()
+                    lookback.clear()
+                    lookback.append(data)
                 if speech_start is None:
+                    entry_gap = EntryGap()
+                    entry_gap.voice(frame_seconds)
+                    # A new sound invalidates an earlier ready event before
+                    # the holdoff/connection delay; never replay an old cue.
+                    self.wake_ready.clear()
+                    self.dev_vad.add('holdoff_starts')
                     speech_start = time.time()
+                    speech_local_sequence = local_sequence or 0
+                    # Freeze the history before holdoff consumes more frames in
+                    # the rolling deque. Otherwise four holdoff frames evict
+                    # four of eight configured pre-roll frames, clipping calls.
+                    speech_history = (
+                        list(lookback)[:-1][-voice_cfg.PRE_ROLL_FRAMES:]
+                        if voice_cfg.PRE_ROLL_FRAMES > 0 else []
+                    )
                     speech_pre_buffer = [data]
                 else:
                     speech_pre_buffer.append(data)
@@ -1229,13 +1577,17 @@ class VoiceService:
                 # A barge-in skips both the holdoff and Silero: it already paid
                 # a stricter test, and the audio it captured is post-AEC
                 # double-talk that Silero would reject on quality alone.
-                if force_open or (time.time() - speech_start) >= voice_cfg.SPEECH_HOLDOFF_S:
+                if force_open or entry_gap.voiced_duration >= voice_cfg.SPEECH_HOLDOFF_S:
+                    self.dev_vad.add('holdoff_reached')
                     if self._silero_vad is not None and not force_open:
                         combined = self._np.concatenate(speech_pre_buffer)
+                        self.dev_vad.add('silero_checks')
                         if not self._silero_is_speech(combined, device_rate):
+                            self.dev_vad.add('silero_rejections')
                             speech_start = None
                             speech_pre_buffer = []
                             continue
+                        self.dev_vad.add('silero_passes')
                     # Prepend pre-trigger history from lookback.
                     buffered = len(speech_pre_buffer)
                     history = (
@@ -1246,7 +1598,7 @@ class VoiceService:
                     # An ordinary turn keeps the short one, or every utterance
                     # would start with a second of room noise.
                     if not force_open:
-                        history = history[-voice_cfg.PRE_ROLL_FRAMES:]
+                        history = speech_history
                     else:
                         history = history[-voice_cfg.BARGE_IN_PRE_ROLL_FRAMES:]
                         # These frames were captured while the speaker was
@@ -1305,6 +1657,7 @@ class VoiceService:
                         for f in all_frames
                     ]
                     force_open = False
+                    self.dev_vad.add('session_attempts')
                     self._stream_session(
                         mic,
                         frame_size,
@@ -1312,6 +1665,7 @@ class VoiceService:
                         preconnected_session=keepalive_session,
                         speech_pre_buffer=speech_pre_buffer,
                         pending_listening_cue_id=pending_listening_cue_id,
+                        local_min_sequence=speech_local_sequence,
                     )
                     keepalive_session = None
                     speech_start = None
@@ -1319,6 +1673,7 @@ class VoiceService:
                     # Clear lookback so the next session doesn't replay tail
                     lookback.clear()
                     self._silero_reset_state()
+                    self._local_wake_reset()
                     logger.info("VAD resumed — mic active, waiting for next speech")
                     # Cooldown after session to let resources clean up
                     time.sleep(voice_cfg.SESSION_COOLDOWN_S)
@@ -1331,7 +1686,33 @@ class VoiceService:
                             logger.info(
                                 "STT keepalive: pre-connected, waiting for speech..."
                             )
+                    # A confirmed bare wake may become ready only after the
+                    # previous session, cooldown and optional reconnect finish.
+                    from hal import app_state as _ready_state
+                    self.wake_ready.arm(
+                        self._running and self._wakeword_focus.is_active()
+                        and not self._tts_is_speaking() and not self._music_is_playing()
+                        and not getattr(_ready_state, '_mic_muted', False)
+                        and not getattr(_ready_state, '_hw_mic_switch_muted', False)
+                        and not getattr(_ready_state, '_sleeping', False)
+                        and getattr(_ready_state, '_current_emotion', None) != presets.EMO_THINKING,
+                        focus_remaining=self._wakeword_focus.remaining(),
+                    )
             else:
+                # Preserve a short energy dip inside an otherwise viable
+                # candidate.  Its duration is excluded from voiced holdoff;
+                # long gaps and long candidates still reset the normal gate.
+                frame_seconds = len(data) / device_rate
+                if (speech_start is not None and entry_gap is not None
+                        and entry_gap.silence(frame_seconds)):
+                    speech_pre_buffer.append(data)
+                    continue
+                if speech_start is not None:
+                    self.dev_vad.add('holdoff_resets')
+                    speech_history = []
+                    self._silero_reset_state()
+                    lookback.clear()
+                    lookback.append(data)
                 speech_start = None
                 speech_pre_buffer = []
                 if energy >= voice_cfg.RMS_THRESHOLD:
@@ -1351,6 +1732,8 @@ class VoiceService:
         preconnected_session=None,
         speech_pre_buffer=None,
         pending_listening_cue_id=None,
+        local_wake_triggered=False,
+        local_min_sequence=0,
     ):
         """Stream audio to STT provider until silence or TTS interrupts.
 
@@ -1382,6 +1765,10 @@ class VoiceService:
         # Latch focus at session start. A user who began speaking before the
         # deadline may finish their sentence after it, but a later session must
         # use the wake phrase again.
+        # Capture the focus generation *before* checking activity. If any
+        # newer gesture grants focus while this capture runs, a stale bare-wake
+        # final must never shorten that newer authorization.
+        focus_generation = self._wakeword_focus.generation()
         wakeword_followup_active = (
             hal_config.WAKEWORD_ENABLED and self._wakeword_focus.is_active()
         )
@@ -1422,8 +1809,16 @@ class VoiceService:
         # result ("Moon" → "Mom"). It improves observability while the user is
         # speaking, but a turn is not dispatched or committed to realtime until
         # a final result confirms the wake phrase.
+        capture_id = uuid.uuid4().hex
+        self.wake_ready.begin(capture_id)
+        self.dev_transcript.begin(capture_id)
         wake_word_detected = threading.Event()
         wake_word_confirmed = threading.Event()
+        text_wake_detected = threading.Event()
+        local_wake_hit = [False]
+        local_wake_seen = [False]
+        local_wake_cancelled = [False]
+        local_wake_token = self._local_wake_token()
         capture_complete = threading.Event()
         # STT providers disagree on interim updates: some re-send the entire
         # hypothesis ("Hello" → "Hello Luna"), while others emit only the new
@@ -1431,6 +1826,9 @@ class VoiceService:
         # either shape can arm the gate as soon as the alias is complete.
         wake_partial_hypothesis = [""]
         wake_final_hypothesis = [""]
+        preview_partial_hypothesis = [""]
+        from hal.routes.display import video_active, video_stop
+        final_video_stop = FinalVideoStop(video_active, video_stop)
 
         def wake_partial_candidate(text: str) -> str:
             wake_partial_hypothesis[0] = merge_stt_hypothesis(
@@ -1485,9 +1883,17 @@ class VoiceService:
                 hal_config.WAKEWORD_ENABLED
                 and candidate
                 and self._decorator.starts_with_wake_word(candidate)
-                and not wake_word_detected.is_set()
             ):
+                text_wake_detected.set()
+                # The eye acknowledges the exact named call at this gate. A
+                # missing final transcript must not prevent caller acquisition.
+                if source == "partial" and is_exact_lampy_call(candidate):
+                    signal_confirmed_call(candidate)
+                if wake_word_detected.is_set():
+                    fire_listening_cue()
+                    return
                 wake_word_detected.set()
+                self._capture_authorize(capture_id)
                 logger.info(
                     "Wake-word gate opened by STT %s: '%s'", source, candidate
                 )
@@ -1496,6 +1902,28 @@ class VoiceService:
                 # land the moment the device knows it is being addressed.
                 fire_listening_cue()
 
+        wake_direction_sent = [False]
+
+        def signal_confirmed_call(candidate: str = "", *, local_keyword=False) -> None:
+            if wake_direction_sent[0] or not hal_config.WAKEWORD_ENABLED:
+                return
+            try:
+                from hal import app_state
+                allowed=(self._running and not app_state._mic_muted
+                         and not app_state._hw_mic_switch_muted and not app_state._sleeping
+                         and not app_state._tts_speaking)
+                if local_keyword:
+                    # accept_local_wake already holds the privacy lock and
+                    # validated the current detector epoch and eligibility.
+                    wake_direction_sent[0]=publish_local_wake(capture_id,allow=bool(allowed))
+                else:
+                    wake_direction_sent[0]=publish_wake_direction(capture_id,candidate,allow=bool(allowed))
+                if wake_direction_sent[0]:
+                    logger.info("Caller-direction wake acknowledged (%s)", "local keyword" if local_keyword else "STT")
+            except Exception:
+                # Wake localization is supplementary; never interrupt voice.
+                pass
+
         def confirm_wake_word_gate(candidate: str) -> None:
             if (
                 hal_config.WAKEWORD_ENABLED
@@ -1503,8 +1931,48 @@ class VoiceService:
                 and self._decorator.starts_with_wake_word(candidate)
             ):
                 wake_word_confirmed.set()
+                signal_confirmed_call(candidate)
                 open_wake_word_gate(candidate, "final")
                 logger.info("Wake-word gate confirmed by STT final: '%s'", candidate)
+
+        def accept_local_wake(triggered=False, discontinuity=False):
+            if wakeword_followup_active or not hal_config.WAKEWORD_ENABLED:
+                return
+            # Remember a discontinuity for the rest of this capture, even if
+            # privacy/playback later clears. Never resurrect a latched hit.
+            if (discontinuity or self._local_wake_token() != local_wake_token
+                    or not self._local_wake_allowed()):
+                local_wake_cancelled[0] = True
+                local_wake_hit[0] = False
+                if (not text_wake_detected.is_set() and not wake_word_confirmed.is_set()
+                        and not self._wakeword_focus.is_active()):
+                    wake_word_detected.clear()
+                    self._capture_deauthorize(capture_id)
+                self._local_wake_reset()
+                return
+            if local_wake_cancelled[0] or local_wake_hit[0]:
+                return
+            if triggered or self._local_wake_consume(local_min_sequence):
+                # Serialize against synchronous privacy/playback invalidation.
+                with self._local_wake_lock:
+                    if (self._local_wake_token() != local_wake_token
+                            or not self._local_wake_allowed()):
+                        local_wake_cancelled[0] = True
+                        return
+                    local_wake_hit[0] = True
+                    local_wake_seen[0] = True
+                    self._local_wake_capture_owner = (
+                        capture_id, text_wake_detected, wake_word_confirmed)
+                    wake_word_detected.set()
+                    # The eye uses capture authorization and the ready token
+                    # directly. Do not run the synchronous emotion/servo handler
+                    # on the microphone thread while holding the privacy lock.
+                    self._capture_authorize(capture_id)
+                    # This is the same local keyword acceptance that the eye
+                    # uses; it is independent of any cloud transcript.
+                    signal_confirmed_call(local_keyword=True)
+
+        accept_local_wake(local_wake_triggered)
 
         def on_transcript(text: str, is_final: bool):
             if text.strip():
@@ -1512,6 +1980,8 @@ class VoiceService:
             if not is_final:
                 logger.info("STT partial: '%s'", text)
                 candidate = wake_partial_candidate(text)
+                preview_partial_hypothesis[0] = merge_stt_hypothesis(preview_partial_hypothesis[0], text)
+                self.dev_transcript.update(capture_id, ' '.join(final_segments + [preview_partial_hypothesis[0]]), False)
                 if hal_config.WAKEWORD_ENABLED:
                     logger.debug("Wake-word partial candidate: '%s'", candidate)
                     open_wake_word_gate(candidate, "partial")
@@ -1533,6 +2003,9 @@ class VoiceService:
             # Flux model fires multiple EndOfTurn events for natural pauses within
             # one utterance, so sending immediately would split a single sentence.
             logger.info("STT final segment: '%s'", text)
+            # Video audio can keep the session open after the user speaks.
+            # Act on exact confirmed segments without waiting for silence.
+            final_video_stop.on_final(text)
             if hal_config.WAKEWORD_ENABLED:
                 confirm_wake_word_gate(wake_final_candidate(text))
             # A turn's text is the LATEST sentence: default to this final, even
@@ -1557,6 +2030,8 @@ class VoiceService:
                 if seg:
                     final_segments.append(seg)
             last_partial[0] = ""
+            preview_partial_hypothesis[0] = ""
+            self.dev_transcript.update(capture_id, ' '.join(final_segments), True)
             final_sent[0] = True
 
         rt_audio_buffer: list = []
@@ -1675,8 +2150,7 @@ class VoiceService:
             connect_done = threading.Event()
 
             def _do_connect():
-                connect_ok[0] = stt_session.start(on_transcript)
-                connect_done.set()
+                _stt_start_diagnostic(stt_session, on_transcript, self.dev_vad, connect_ok, connect_done)
 
             if preconnected_session:
                 connect_ok[0] = True
@@ -1692,6 +2166,8 @@ class VoiceService:
                     connect_done.wait(timeout=2)
                     break
                 data, overflowed = mic.read(frame_size)
+                self._local_wake_feed(data, device_rate, overflowed)
+                accept_local_wake(discontinuity=overflowed)
                 if not overflowed:
                     pre_buffer.append(
                         resample_to_stt(data, device_rate, voice_cfg.STT_RATE, self._np)
@@ -1699,6 +2175,7 @@ class VoiceService:
 
             if not connect_ok[0]:
                 return
+            self.dev_vad.add('stt_connected')
 
             # Always-listening mode starts now. In wake-word mode this returns
             # immediately until an STT partial callback sets the Event.
@@ -1771,7 +2248,9 @@ class VoiceService:
                 # gate now and flush that complete pre-roll exactly once.
                 start_realtime_turn()
 
-            self._listening = True
+            self._capture_begin(capture_id, not hal_config.WAKEWORD_ENABLED or
+                                wakeword_followup_active or wake_word_detected.is_set())
+            self.dev_vad.add('capture_begun')
             last_speech_time = time.time()
             session_start = time.time()
             # Track index of last frame with speech energy — used to trim
@@ -1829,9 +2308,19 @@ class VoiceService:
                     break
 
                 data, overflowed = mic.read(frame_size)
+                self._local_wake_feed(data, device_rate, overflowed)
+                accept_local_wake(discontinuity=overflowed)
                 if overflowed:
                     continue
 
+                current_id, addressed = self.capture_status
+                from hal import app_state as _preview_state
+                if (getattr(_preview_state, "_mic_muted", False) or
+                        getattr(_preview_state, "_hw_mic_switch_muted", False) or
+                        getattr(_preview_state, "_sleeping", False) or self._tts_is_speaking()):
+                    self.dev_waveform.clear()
+                else:
+                    self.dev_waveform.publish(data, current_id, addressed, voice_cfg.RMS_THRESHOLD)
                 resampled = resample_to_stt(data, device_rate, voice_cfg.STT_RATE, self._np)
                 try:
                     stt_session.send_audio(resampled)
@@ -1898,6 +2387,7 @@ class VoiceService:
                         logger.info("Silence detected, disconnecting STT")
                     break
         except Exception as e:
+            self.dev_vad.add('session_errors')
             if _is_normal_ws_close(e):
                 logger.warning(
                     "STT session closed normally (1000) before turn completion; "
@@ -1906,8 +2396,22 @@ class VoiceService:
             else:
                 logger.error("STT stream error: %s", e)
         finally:
+            # The local worker may finish the last submitted frame just after
+            # STT closes. Give it a bounded chance to publish before resetting
+            # the capture epoch; privacy changes interrupt and invalidate it.
+            if local_wake_token and not local_wake_cancelled[0] and not local_wake_hit[0]:
+                detector, epoch = local_wake_token
+                detector.fence(epoch, timeout=.15)
+            accept_local_wake()
             self._backchannel.reset()
-            self._listening = False
+            self._capture_end(capture_id)
+            local_lock = getattr(self, '_local_wake_lock', None)
+            if local_lock:
+                with local_lock:
+                    owner = self._local_wake_capture_owner
+                    if owner and owner[0] == capture_id:
+                        self._local_wake_capture_owner = None
+            self.dev_waveform.clear()
             stt_session.close()
             if pending_listening_cue_id is not None:
                 # If STT produced a partial, its real listening emotion already
@@ -1950,6 +2454,9 @@ class VoiceService:
                         "Wake-word partial rejected — no matching final STT result; dropping turn"
                     )
 
+            if wake_word_confirmed.is_set():
+                signal_confirmed_call(combined)
+
             # A VAD-confirmed utterance can begin while the camera is pointed
             # away from the remembered user. In that precise no-evidence case
             # gaze requested an asynchronous re-acquire at speech start. Check
@@ -1980,6 +2487,41 @@ class VoiceService:
                     or (hal_config.WAKEWORD_ENABLED and self._wakeword_focus.is_active())
                 )
 
+            # An active video may confuse the short-turn speech classifier.
+            # Handle only the exact stop vocabulary first, and only if the
+            # player confirms it is active; other turns keep the normal gates.
+            video_interrupted = final_video_stop.accepted() or interrupt_video(
+                combined, video_active, video_stop
+            )
+            # Consume exact local controls once the assembled transcript is authorized.
+            tuner_handled = not video_interrupted and route_tuner(
+                combined,
+                addressed=bool(wake_word_confirmed.is_set() or wakeword_followup_active
+                               or self._wakeword_focus.is_active() or not hal_config.WAKEWORD_ENABLED),
+                video_active=video_active,
+            )
+            if tuner_handled:
+                logger.info("Local guitar tuner consumed voice command")
+            # A wake phrase alone opens a follow-up window, but is not a task
+            # to dispatch. Never classify any attached command as wake-only.
+            wake_only = bool(
+                not tuner_handled and not video_interrupted and hal_config.WAKEWORD_ENABLED and (
+                    (wake_word_confirmed.is_set() and is_bare_wake(
+                        combined, self._decorator._normalized_wake_phrases(), _EXACT_VIDEO_CALLS))
+                    or (local_wake_seen[0] and not wake_word_confirmed.is_set())
+                )
+            )
+            realtime_turn_started = _discard_wake_only_activity(
+                wake_only or tuner_handled, realtime_turn_started, hal_config.REALTIME_ENABLED, self._realtime
+            )
+            if video_interrupted and realtime_turn_started:
+                if hal_config.REALTIME_ENABLED:
+                    try:
+                        self._realtime.discard_open_activity("video-stop")
+                    except Exception as exc:
+                        logger.warning("Realtime video-stop discard failed: %s", exc)
+                realtime_turn_started = False
+
             # Noise guard: a session can open on a noise blip that fools the entry
             # VAD, and STT then either finds no words or invents a short filler for
             # it. Re-check the FULL captured buffer with Silero; if it isn't speech,
@@ -1988,7 +2530,8 @@ class VoiceService:
             # Fail-open: any error → leave it True (don't drop a real turn).
             rt_audio_is_speech = True
             if (
-                needs_noise_guard(combined)
+                not video_interrupted
+                and needs_noise_guard(combined)
                 and hal_config.REALTIME_REQUIRE_SPEECH_ON_EMPTY_STT
                 and audio_buffer
             ):
@@ -2063,7 +2606,9 @@ class VoiceService:
                 )
 
             speaker_prepass_thread = None
-            if defer_speaker_prepass:
+            if wake_only or tuner_handled:
+                pass  # Local turns need no speaker prepass.
+            elif defer_speaker_prepass:
                 logger.info(
                     "[realtime] Short transcript — deferring speaker-ID prepass "
                     "until after the AI rejection decision"
@@ -2123,7 +2668,7 @@ class VoiceService:
                         rt_audio_is_speech,
                         buf_duration,
                     )
-            else:
+            elif not tuner_handled and not video_interrupted and not wake_only:
                 start_realtime_turn()
 
             # Everything below reads the resolved speaker, so the parallel
@@ -2236,7 +2781,7 @@ class VoiceService:
                 or (hal_config.WAKEWORD_ENABLED and self._wakeword_focus.is_active())
             )
             wakeword_authorized = wake_word_confirmed.is_set() or wakeword_followup_active
-            dispatch_to_main = should_dispatch_to_main(
+            dispatch_to_main = not tuner_handled and not wake_only and not video_interrupted and should_dispatch_to_main(
                 hal_config.WAKEWORD_ENABLED,
                 wakeword_authorized,
             )
@@ -2244,7 +2789,27 @@ class VoiceService:
             if defer_speaker_prepass and dispatch_to_main and not downstream_dropped:
                 resolve_turn_speaker_identity(after_realtime_decision=True)
 
-            if dispatch_to_main:
+            if tuner_handled:
+                from hal import app_state as _tuner_state
+                self.wake_ready.cancel(capture_id)
+                _tuner_state.clear_listening_cue()
+            elif wake_only:
+                # A deliberate bare wake resets the older idle window to six
+                # seconds. Active captures retain their session-start latch;
+                # a newer concurrently granted focus is never shortened.
+                if local_wake_seen[0] and not wake_word_confirmed.is_set():
+                    if local_wake_cancelled[0] or not self._commit_local_wake(
+                            local_wake_token, focus_generation, capture_id):
+                        self.wake_ready.cancel(capture_id)
+                        if listening_emotion_sent[0]:
+                            from hal import app_state
+                            app_state.clear_listening_cue()
+                else:
+                    replaced = self._wakeword_focus.replace_if_generation(
+                        focus_generation, _BARE_WAKE_WAIT_SECONDS)
+                    if replaced or self._wakeword_focus.is_active():
+                        self.wake_ready.prepare(capture_id)
+            elif dispatch_to_main:
                 # Gemini's audio context and [TTS HISTORY] are session-local.
                 # When this turn is delegated or falls back to the main agent,
                 # persist the user's request before sending it downstream so a

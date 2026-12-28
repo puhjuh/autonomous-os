@@ -14,6 +14,8 @@ class RpicamControls(BaseModel):
     shutter_us: int = Field(default=0, ge=0, le=100000)
     gain: float = Field(default=0, ge=0, le=16)
     autofocus_mode: Literal["continuous", "auto", "manual"] = "continuous"
+    # Minimum hold after each autofocus scan; 0 keeps continuous autofocus.
+    autofocus_interval_s: int = Field(default=0, ge=0, le=30)
     lens_position: float = Field(default=1, ge=0, le=32)
     awb: Literal["auto", "indoor", "daylight"] = "auto"
     flicker_hz: Literal[0, 50, 60] = 0

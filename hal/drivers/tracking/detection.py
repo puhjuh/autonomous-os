@@ -200,7 +200,7 @@ def _iou_xyxy(a, b) -> float:
 
 
 def _measurable_faces(faces) -> list:
-    """The detector rows whose box is a real number, dropping the rest.
+    """Finite face rows that clear the shared face confidence floor.
 
     YuNet can return a non-finite bbox — device-observed on a face leaving the
     frame while tracking (offset past 25% of the frame, bbox_area down to 1.9%,
@@ -221,9 +221,11 @@ def _measurable_faces(faces) -> list:
     for f in faces:
         try:
             box = [float(v) for v in f[:4]]
-        except (TypeError, ValueError):
+            score = float(f[-1])
+        except (TypeError, ValueError, IndexError):
             continue
-        if all(math.isfinite(v) for v in box):
+        if (all(math.isfinite(v) for v in box) and math.isfinite(score)
+                and score >= _YUNET_CONF):
             out.append(f)
     return out
 
@@ -612,6 +614,8 @@ class ObjectDetector:
 
             frame_area = float(frame.shape[0] * frame.shape[1])
             target_key = (target or "").lower().strip()
+            conf_floor = max(C.DETECT_MIN_CONFIDENCE,
+                             _YUNET_CONF if target_key in _FACE_TARGET_ALIASES else 0.0)
             valid = []
             rival_boxes = []  # (cname, conf, xyxy) — competing-class detections
             for d in detections:
@@ -624,7 +628,7 @@ class ObjectDetector:
                     reason = "RIVAL"
                     rival_boxes.append((cname, conf,
                                         (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)))
-                elif conf < C.DETECT_MIN_CONFIDENCE:
+                elif not math.isfinite(conf) or conf < conf_floor:
                     reason = "REJECTED (conf)"
                 elif not (C.DETECT_MIN_AREA_RATIO <= area_ratio <= C.DETECT_MAX_AREA_RATIO):
                     reason = "REJECTED (size)"
@@ -642,7 +646,7 @@ class ObjectDetector:
                 logger.warning(
                     "YOLOWorld: '%s' — %d detection(s) but none passed filters "
                     "(conf >= %.2f, area %.1f%%–%.1f%%)",
-                    target, len(detections), C.DETECT_MIN_CONFIDENCE,
+                    target, len(detections), conf_floor,
                     C.DETECT_MIN_AREA_RATIO * 100, C.DETECT_MAX_AREA_RATIO * 100,
                 )
                 return None

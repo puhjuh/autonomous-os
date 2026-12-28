@@ -220,3 +220,66 @@ def test_object_tracking_remains_one_shot(monkeypatch):
     assert not service.start(target_label='cup', camera_capture=object(), animation_service=object())
     assert len(calls) == 1
     assert not service.is_tracking
+
+
+def test_voice_handoff_wakes_face_watch_without_retry_delay(monkeypatch):
+    import time
+    service=TrackerService()
+    attempts=[]
+    anchors=[]
+    service._recent_face=object()
+    first=threading.Event()
+    second=threading.Event()
+
+    def acquire(bbox,label,camera,animation):
+        state=TrackingState(target_label=label,bbox=(1,2,30,40),face_visible=True)
+        state.running.set()
+        service._state=state
+        attempts.append(state)
+        anchors.append(service._recent_face)
+        def track():
+            while state.running.is_set():
+                time.sleep(.01)
+        state.thread=threading.Thread(target=track)
+        state.thread.start()
+        (first if len(attempts)==1 else second).set()
+        return True
+
+    monkeypatch.setattr(service,'_start_locked',acquire)
+    try:
+        assert service.start(target_label='face',camera_capture=object(),animation_service=object())
+        assert first.wait(1.)
+        assert service.request_face_reacquire()
+        assert second.wait(.8), "handoff must not wait for ordinary 2s retry"
+        assert not attempts[0].running.is_set()
+        assert not attempts[0].thread.is_alive()
+        assert attempts[1].running.is_set()
+        assert anchors[0] is not None and anchors[1] is None
+        service.stop()
+        assert not service.request_face_reacquire()
+    finally:
+        service.stop()
+
+
+def test_face_confidence_thresholds_keep_geometry_and_incumbent():
+    from hal.drivers.tracking import face_selection as f
+    row=[100,100,100,140,128,140,170,140,150,165,130,193,167,193]
+    def pick(score, incumbent=None):
+        return f.select([row+[score]],640,480,incumbent)
+    assert pick(.59) is None
+    assert pick(.60) is not None
+    assert pick(.55,row[:4]) is not None
+    assert pick(.54,row[:4]) is None
+    assert f.CROP_CONFIRM==.55
+    implausible=row.copy()
+    implausible[8]=500
+    assert f.select([implausible+[.99]],640,480) is None
+
+
+def test_face_relock_timeout_avoids_overlapping_detector_or_valid_pending():
+    from hal.drivers.tracking.tracker_service import _face_relock_due
+    assert not _face_relock_due(2.49,False,False)
+    assert _face_relock_due(2.5,False,False)
+    assert not _face_relock_due(2.9,True,False)
+    assert _face_relock_due(3.5,True,False)
+    assert not _face_relock_due(4.,False,True)

@@ -534,6 +534,11 @@ class DisplayStateResponse(BaseModel):
 class VoiceStatusResponse(BaseModel):
     voice_available: bool
     voice_listening: bool
+    voice_capture_addressed: bool = False
+    voice_capture_id: Optional[str] = None
+    voice_ready_id: Optional[str] = None
+    voice_ready_remaining_s: Optional[float] = None
+    voice_ready_duration_s: Optional[float] = None
     tts_available: bool
     tts_speaking: bool
     tts_detail: Optional[dict] = None

@@ -91,6 +91,9 @@ class PresenseService:
 
         if prev_state in (PresenceState.IDLE, PresenceState.AWAY):
             self._state = PresenceState.PRESENT
+            from hal import app_state as state
+            if state.always_awake_enabled():
+                return
             logger.info(
                 "Presence: %s → PRESENT (motion detected, restoring light)", prev_state
             )
@@ -117,6 +120,10 @@ class PresenseService:
 
         # Guard mode: never transition to IDLE or AWAY — the device must stay alert.
         if self._is_guard_mode():
+            return
+
+        from hal import app_state as state
+        if state.always_awake_enabled():
             return
 
         elapsed = time.time() - self._last_motion_time

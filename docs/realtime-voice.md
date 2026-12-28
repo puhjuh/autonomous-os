@@ -1290,3 +1290,8 @@ disables the separate Gemini/OpenAI realtime agent. Otherwise the default Gemini
 agent tries to start without a key. This does not disable the normal voice pipeline.
 A live microphone check after the upgrade transcribed the full weather question
 correctly, opened the wake gate, identified PJ, and forwarded it to Claude.
+
+
+### Named YouTube video requests
+
+When the display capability is available, a complete request such as “play Gangnam Style on YouTube” or “show the Gangnam Style video” routes directly to the video display search. Topic-free, anaphoric, URL-like, negated and other-device requests do not use this shortcut; they fall through to existing handling. Playback is asynchronous, so an accepted request does not itself prove the video started.

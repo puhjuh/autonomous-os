@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, File, Form, UploadFile
+from fastapi import APIRouter, HTTPException, File, Form, UploadFile, Request
 from pydantic import BaseModel, Field
 from hal.drivers.tracking.affect import STYLES
 
@@ -42,6 +42,10 @@ from hal.presets import (
 )
 
 router = APIRouter(tags=["Servo"])
+
+# Opt-in direct face detection is separate from the existing tracking/LCD path.
+from hal.drivers.tracking.yunet_measurement import YuNetMeasurement
+_yunet_measurement = YuNetMeasurement()
 
 
 def _sleep_servo_locked() -> bool:
@@ -563,6 +567,28 @@ def start_tracking(req: ServoTrackRequest):
     }
 
 
+@router.get("/servo/track/controls")
+def get_tracking_controls():
+    """Box/center easing controls, independent of camera capture settings."""
+    if not state.tracker_service:
+        return {"supported": False, "settings": {}, "defaults": {}}
+    return state.tracker_service.get_controls()
+
+
+@router.post("/servo/track/controls")
+def set_tracking_controls(patch: dict):
+    """Persist validated controls; the active tracker reads them next frame."""
+    if not state.tracker_service:
+        raise HTTPException(503, "Tracker service not available")
+    try:
+        return state.tracker_service.set_controls(patch)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        state.logger.warning("Could not persist tracking controls: %s", exc)
+        raise HTTPException(500, "Could not save tracking controls") from exc
+
+
 @router.post("/servo/track/stop", response_model=ServoTrackResponse)
 def stop_tracking():
     """Stop the current tracking session."""
@@ -588,6 +614,79 @@ def get_tracking_status():
         "bbox": s["bbox"],
         "confidence": s.get("confidence"),
     }
+
+
+@router.get("/servo/track/measurement")
+def get_face_tracking_measurement(aim: bool = False):
+    """Latest trusted face observation, tied to its actual capture time."""
+    if not state.tracker_service:
+        raise HTTPException(503, "Tracker service not available")
+    if aim:
+        tracker=state.tracker_service
+        measurement=tracker.face_aim
+        # A live capture with an actively searching face tracker is distinct
+        # from a camera that is disabled, stale or disconnected. The motor
+        # controller may use this only when no detected face is present.
+        status=tracker.status
+        captured=None
+        if not state._camera_disabled and state.camera_capture is not None:
+            snapshot=getattr(state.camera_capture,"last_frame_snapshot",None)
+            if isinstance(snapshot,tuple) and len(snapshot)==2:
+                frame,stamp=snapshot
+                if frame is not None and isinstance(stamp,(int,float)):
+                    captured=stamp
+        return {"measurement": measurement, "source": "display",
+                "searching": bool(status.get("tracking") and status.get("searching") and status.get("target")=="face" and measurement is None),
+                "camera_captured_monotonic": captured}
+    return {"measurement": state.tracker_service.face_measurement}
+
+
+@router.post("/servo/track/reacquire")
+def request_face_reacquire(request: Request):
+    """Internal handoff after the attended sound-directed yaw settles."""
+    if request.client is None or request.client.host not in ("127.0.0.1","::1"):
+        raise HTTPException(403,"Local worker only")
+    if state._camera_disabled or state._sleeping or not state.tracker_service:
+        return {"accepted":False}
+    return {"accepted":state.tracker_service.request_face_reacquire()}
+
+
+@router.get("/servo/track/detected-face")
+def get_direct_face_measurement(fallback: bool = False, motor: bool = False, blaze: bool = False, center: bool = False):
+    """Frame-bound YuNet face detection; optional tracker fallback is labeled.
+
+    Missing/ambiguous/stale faces never fall back. A caller may explicitly ask
+    for the existing tracker only if the independent detector cannot load.
+    """
+    if state._camera_disabled:
+        return {"status": "camera_unavailable", "source": "yunet", "measurement": None}
+    if motor and blaze:
+        tracker = getattr(state, "tracker_service", None)
+        hint = None if center else getattr(tracker, "face_measurement", None)
+        result = _yunet_measurement.measure(state.camera_capture, motor=True, blaze=True,
+                                            hint=hint, center=center)
+        return dict(result, source="blazeface")
+    result = _yunet_measurement.measure(state.camera_capture, motor=motor)
+    if motor and isinstance(result.get("scene"), dict):
+        # Reuse the green preview track without another camera request.
+        # Never mutate the cached YuNet result or substitute a detector score.
+        tracker = getattr(state, "tracker_service", None)
+        sample = getattr(tracker, "face_measurement", None) if result.get("status") == "ok" else None
+        result = dict(result, scene=dict(result["scene"], os_face=sample))
+    if fallback and result["status"] == "detector_unavailable" and state.tracker_service:
+        sample = state.tracker_service.face_measurement
+        if sample is not None:
+            sample = dict(sample, confidence_kind="tracker_quality")
+            return {"status": "fallback", "source": "tracker", "measurement": sample}
+    return result
+
+
+@router.get("/servo/track/detected-face/cached")
+def get_cached_direct_face_measurement():
+    """Read only the recent motor detector observation; never start inference."""
+    if state._camera_disabled:
+        return {"status": "camera_unavailable", "source": "yunet", "measurement": None}
+    return _yunet_measurement.cached(state.camera_capture)
 
 
 @router.post("/servo/track/update", response_model=ServoTrackResponse)

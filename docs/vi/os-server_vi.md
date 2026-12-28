@@ -770,3 +770,10 @@ Thiết bị đã có mật khẩu quản trị nhưng chưa có `llm_api_key` (
 Đặt `LAMP_AMBIENT_MUMBLE=false` trong môi trường OS server để tắt lời tự nói khi nhàn rỗi nhưng vẫn giữ ánh sáng và chuyển động. Âm đệm khi lắng nghe của HAL được điều khiển riêng: đặt `HAL_BACKCHANNEL_FILLERS` thành chuỗi rỗng trong môi trường HAL. Khởi động lại dịch vụ tương ứng sau khi thay đổi.
 
 Trình nhận dạng giọng nói Deepgram của HAL hỗ trợ biến môi trường khởi động `DEEPGRAM_MODEL` (ví dụ `nova-3`). Khi biến trống hoặc chưa được đặt, mô hình vẫn là `flux-general-en`. Đặt `HAL_STT_PROVIDER=deepgram` để thay lựa chọn Whisper cục bộ; khóa API được lưu trong trường `deepgram_api_key` của cấu hình OS riêng tư. Nova-3 nhận tên dùng để đánh thức dưới dạng keyterm. Khởi động lại HAL sau khi thay đổi môi trường.
+
+
+### Khởi động camera USB ở đầu đèn — 2026-10-26
+
+PJ xác nhận camera Arducam STARVIS 2, ASIN B0H3JS97RS. Pi nhận Sonix/Microdia 0c45:6360, SN0001, qua hub Terminus 1a40:0101 ở 480 Mbps. Cấu hình riêng `~/.config/lamp/hal.env` dùng `HAL_SIM_CAMERA_DRIVER=host`, độ phân giải 1280×720 và `HAL_CAMERA_DEVICE=/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0`.
+
+`lamp-boot.sh` chờ thiết bị tối đa 30 giây, xuất tên tệp thành `HAL_CAMERA_NAME`; nếu thiếu thì thoát để systemd thử lại sau 5 giây. `lamp-stack.target` đã bật cùng user lingering. Giữ nguyên cách khởi động CSI, cấu hình không có đường dẫn thiết bị và trạng thái tắt camera thủ công. Trên Linux, host capture đặt MJPEG sau kích thước rồi yêu cầu 30 fps (hoặc FPS được chỉ định), kể cả khi mở lại. Trước đó YUYV chỉ đạt chế độ 10 fps ở 720p; macOS không đổi. Đã kiểm tra khởi động lại dịch vụ và hình trực tiếp; chưa kiểm tra tắt/bật nguồn toàn bộ Pi. Điều khiển động cơ vật lý vẫn tắt.

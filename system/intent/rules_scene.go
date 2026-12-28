@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"go.autonomous.ai/os/system/device"
+	"go.autonomous.ai/os/system/lib/hal"
 )
 
 // Words that mean "leave the scene" — English only; the intent layer always
@@ -52,7 +53,9 @@ func sceneOn(keywords ...string) func(string) bool {
 func sceneExec(scene, reply string) func(string) *Result {
 	return func(string) *Result {
 		body := fmt.Sprintf(`{"scene":"%s"}`, scene)
-		post("/scene", body)
+		if err := hal.PostRaw("/scene", body); err != nil {
+			return &Result{TTSText: "I couldn't apply that scene."}
+		}
 		return &Result{TTSText: reply, LEDChanged: true, Actions: []string{"POST /scene " + body}}
 	}
 }
@@ -105,9 +108,10 @@ var sceneRules = []rule{
 		capability: device.CapLight,
 		match:      sceneOn("goodnight", "good night", "night mode"),
 		exec: func(string) *Result {
-			post("/scene", `{"scene":"night"}`)
-			postEmotion(`{"emotion":"sleepy","intensity":0.4}`)
-			return &Result{TTSText: "Goodnight!", LEDChanged: true, Actions: []string{`POST /scene {"scene":"night"}`, `POST /emotion {"emotion":"sleepy","intensity":0.4}`}}
+			return runNightScene(hal.AlwaysAwake(),
+				func() error { return hal.PostRaw("/scene", `{"scene":"night"}`) },
+				func() { postEmotion(`{"emotion":"sleepy","intensity":0.4}`) },
+			)
 		},
 	},
 	{
@@ -116,4 +120,16 @@ var sceneRules = []rule{
 		match:      sceneOn("brighter", "energize", "max brightness"),
 		exec:       sceneExec("energize", "Max brightness!"),
 	},
+}
+
+// runNightScene keeps explicit night lighting without an incorrect sleep claim.
+func runNightScene(alwaysAwake bool, setScene func() error, sleep func()) *Result {
+	if err := setScene(); err != nil {
+		return &Result{TTSText: "I couldn't apply that scene."}
+	}
+	if alwaysAwake {
+		return &Result{TTSText: "Night lighting.", LEDChanged: true, Actions: []string{`POST /scene {"scene":"night"}`}}
+	}
+	sleep()
+	return &Result{TTSText: "Goodnight!", LEDChanged: true, Actions: []string{`POST /scene {"scene":"night"}`, `POST /emotion {"emotion":"sleepy","intensity":0.4}`}}
 }

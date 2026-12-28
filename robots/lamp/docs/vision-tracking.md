@@ -29,7 +29,8 @@ User: "Lamp, follow the cup"
          |
     4. Two decoupled threads:
          |   a. Vision loop @ FAST_LOOP_FPS (15):
-         |        ViT update → alpha-beta centroid filter → soft dead zone
+         |        ViT update → box smoothing/jump gate → alpha-beta centroid filter
+         |        → soft dead zone
          |        → PID + velocity feedforward → publish an absolute servo goal
          |        (background YOLO re-detect every 1.5s corrects drift)
          |   b. Servo worker: SmoothDamp glide toward the latest goal
@@ -56,7 +57,7 @@ The camera runs **1280×720**. Every heavy vision component — the ViT tracker 
 
 - COCO has no hand/face class, so `hand`/`face` intentionally fall through to YuNet/YOLOWorld instead of mapping to `person` (which locked onto the whole body).
 - On a local-YOLO miss the code falls back to remote YOLOWorld, **throttled** to at most one attempt per `REMOTE_FALLBACK_MIN_INTERVAL` (2.0 s) so a genuinely unseeable target doesn't hit remote every redetect.
-- Detection quality filters: confidence ≥ `DETECT_MIN_CONFIDENCE` (0.15), area between `DETECT_MIN_AREA_RATIO` (0.3%) and `DETECT_MAX_AREA_RATIO` (80%) of frame.
+- Detection quality filters: generic objects require confidence ≥ `DETECT_MIN_CONFIDENCE` (0.15). Face targets and aliases require confidence ≥ `HAL_YUNET_CONFIDENCE_THRESHOLD` (default 0.4), enforced by both the local YuNet score filter and remote face fallback. Area remains between `DETECT_MIN_AREA_RATIO` (0.3%) and `DETECT_MAX_AREA_RATIO` (80%) of frame.
 - **Lookalike guard (local path)** — local YOLO detects **unrestricted** (no `classes=` filter) so competing classes stay visible, then: (a) the confusion cluster cell phone / mouse / remote needs conf ≥ 0.35 (`_CONFUSABLE_CONF_FLOOR`) instead of the global 0.15; (b) **cross-class disambiguation** — if a box of another class overlaps the candidate (IoU ≥ 0.5) with *higher* confidence, the candidate is rejected ("that's probably a mouse, not the phone you asked for") and the code falls through to the remote fallback. The 0.35 floor applies only to the session-start detect (`strict=True`); mid-session redetects use the global 0.15 floor (a fast-moving phone reconfirms at conf 0.2–0.3, and the reinit gates already protect the lock) — cross-class disambiguation stays on in both modes.
 
 Weights are checked into the repo (`hal/drivers/tracking/models/`) so deploy is one rsync and the Pi never needs internet at boot to start tracking.
@@ -74,6 +75,8 @@ Weights are checked into the repo (`hal/drivers/tracking/models/`) so deploy is 
 
 **Fallback chain:** TrackerVit → CSRT → KCF → MIL. Only ViT exposes a confidence score (used for ghost-lock detection); the others return 1.0.
 
+The `confidence` in tracking status measures ViT lock quality, separately from face detection confidence. It can be below the 0.4 face-detection floor; the existing tracker confidence gates below still apply.
+
 ## Servo Control
 
 Tracking drives 4 joints:
@@ -88,6 +91,8 @@ Pitch is concentrated on the elbow (`PITCH_WEIGHT_ELBOW = 0.90`). Empirically on
 ### Control law (vision loop → servo goal)
 
 Each frame the loop turns the tracker bbox into an absolute servo goal:
+
+The configured box smoothing and jump-confirmation gate first stabilize center and size. The smoothed center then enters the existing control law; raw boxes still determine all original size, confidence, and safety gates.
 
 1. **Alpha-beta filter on the centroid** (`AlphaBetaFilter2D`) — a constant-velocity steady-state Kalman. Smooths jitter, coasts through dropped/garbage frames on prediction, gates outlier teleports (`AB_GATE_PX`), and exposes a velocity estimate. A velocity lead (`AB_LEAD_S = 0.20 s`) aims ahead of the target — cinematic "lead room".
 2. **Tiered dead zone** (`soft_deadband`) — three bands, continuous at both boundaries: true zero inside ±`DEAD_ZONE_INNER_PCT` (2 %, PID clears and, when there is no velocity-pursuit command, the follower is retargeted to its current pose so it cannot continue toward a stale goal); a gentle **creep band** up to the outer edge (`DEAD_ZONE_CREEP_GAIN` = 0.12 slope) so the camera lazily drifts toward center instead of freezing dead — a hard stop here produced the start-stop "security camera" feel; full error beyond the outer edge.
@@ -252,6 +257,18 @@ Detection is open-vocabulary via YOLOWorld (and YuNet for faces) — any text wo
 }
 ```
 
+### GET /servo/track/controls — Read smoothing controls
+
+Returns `supported`, current `settings`, `defaults`, and `face_detection_confidence` (the configured face detector floor, default 0.4). The web proxy is `GET /api/hardware/servo/track/controls`.
+
+### POST /servo/track/controls — Update smoothing controls
+
+Accepts changed `easing`, `smoothing_time_s`, and `jump_debounce_s` fields. Changes persist and apply on the next frame without restarting the camera. `{ "reset": true }` restores the defaults. The web proxy is `POST /api/hardware/servo/track/controls`; valid values and storage are documented under [Tracking smoothing controls](#tracking-smoothing-controls).
+
+```json
+{"easing": "smooth_damp", "smoothing_time_s": 0.3, "jump_debounce_s": 0.1}
+```
+
 ### POST /servo/track/update — Re-initialize bbox
 
 Manual re-init of the tracker with a new bbox without stopping the session (the background YOLO re-detect handles drift automatically; this is for callers that want explicit control).
@@ -290,15 +307,18 @@ Manual re-init of the tracker with a new bbox without stopping the session (the 
 ## Camera Stream Overlay
 
 When tracking is active, the MJPEG stream (`/camera/stream`) draws:
-- Green bounding box around the tracked object
+- Green smoothed bounding box around the tracked object
+- Point at the smoothed target center
+- Crosshair at the center of the frame
 - Target label above the box
 
 ## Web UI
 
 Camera section shows:
 - **Vision Tracking card** — target input, bbox input, Start/Stop/Status buttons
+- **Tracking Smoothing card** — Easing type, Smoothing time, Jump confirmation, Apply, and reset controls; changes apply without a camera restart
 - **Stream badge** — "LIVE" or "TRACKING: {target}"
-- **Confidence** — shown in tracking info panel
+- **Confidence** — ViT lock quality shown in the tracking info panel, separate from the face detector floor
 - **Polling** — status refreshes every 3 seconds
 
 ## Dependencies
@@ -949,8 +969,36 @@ Selecting `face` (including face aliases) arms a continuous search even if the r
 
 ### Pi bounding-box stability
 
-Tracking status and the camera overlay smooth box center and size with a 120 ms time constant. One-frame position/scale outliers are held; two consistent outliers permit relocation. Raw boxes still drive the existing safety gates, so display smoothing does not hide an unsafe motor measurement. Each capture timestamp is processed once when the camera supplies timestamps. Background detector corrections retain their source image, initialize ViT on that image, then advance to the latest frame; failed corrections and results older than two seconds cannot replace the tracker. This avoids initializing an old detection box against a different image.
+Tracking status and the camera overlay use the configured smoothing for box center and size. Distant position or scale jumps are held until they remain consistent for the selected jump-confirmation duration, then follow the configured easing. The smoothed box and center also feed the existing centroid and servo filters; raw boxes continue to determine all original size, confidence, and safety gates. The first frame, reacquisition, and stale frame gaps reset the smoothing state.
+
+Each capture timestamp is processed once when the camera supplies timestamps. Background detector corrections retain their source image, initialize ViT on that image, then advance to the latest frame; failed corrections and results older than two seconds cannot replace the tracker. This avoids initializing an old detection box against a different image.
 
 Camera exposure/focus controls and capture timing are available in Monitor → Camera. Compare measured FPS and frame age when choosing capture rate; requested FPS is not measured throughput.
 
 Tracking registers as an active camera consumer for the entire session and releases that registration on exit, including errors. Closing the browser preview therefore no longer drops an active tracker to the 5 fps idle capture rate.
+
+### Tracking smoothing controls
+
+Monitor → Camera → **Tracking Smoothing** keeps edits local until **Apply** sends changed fields through the controls API above. Changes take effect on the next frame without restarting capture.
+
+| Control | Saved key | Values |
+|---|---|---|
+| Easing type | `easing` | Off (`off`), Ease out (`exponential`, default), Smooth damp (`smooth_damp`) |
+| Smoothing time | `smoothing_time_s` | 0–2 seconds, step 0.05, default 0.3 |
+| Jump confirmation | `jump_debounce_s` | 0–0.5 seconds, step 0.025, default 0.1 |
+
+Smoothing time is approximately the time to settle 95% of a step; a larger value gives a smoother, slower response. Off or a smoothing time of 0 removes interpolation, while the jump gate remains active unless jump confirmation is also 0. `{ "reset": true }` restores the defaults.
+
+The three settings persist across HAL restarts and reboots. `HAL_TRACKING_CONTROLS_PATH` overrides the path, otherwise `HAL_STATE_DIR/tracking-controls.json` is used when configured, falling back to `${XDG_STATE_HOME:-~/.local/state}/lamp/tracking-controls.json`.
+
+## Centering the first stable face
+
+The direct detector adds a timestamped scene with visible boxes to each completed detection. The motor session matches the first stable face by position and size. It pauses on ambiguity. The cached display endpoint adds visible_faces and frame_stamp for one blink on a second arrival. No images or identity profiles are stored.
+
+## USB camera mount
+
+In Face Tracking, stop tracking and set Camera position to Top (0°) or Bottom (180°).
+The Pi saves the selection in `~/.local/state/lamp/usb-camera-rotation`.
+The host capture driver rotates each frame before zoom, detection, stream delivery
+and callbacks. GET `/camera/mount` reports the last applied rotation and monotonic
+frame timestamp. Changing this setting leaves motor control off.

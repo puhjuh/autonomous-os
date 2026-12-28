@@ -13,6 +13,8 @@ JPEG markers, and decode the newest frame with cv2.imdecode. That keeps the
 libcamera ISP — exposure, white balance, lens shading — tuned by the vendor,
 and needs no Python binding that must match the interpreter ABI (python3-picamera2
 is built for the system interpreter, which is not the one HAL's venv runs).
+An optional system-Python Picamera2 child supplies the same JPEG pipe when a
+pause between autofocus scans is selected, without restarting video per scan.
 
 Measured on a Reachy Mini Wireless (CM4, daemon running its control loop):
 1280x720 MJPEG at 15 fps requested delivers ~14 fps for ~21% of one core.
@@ -23,9 +25,12 @@ holds it until `POST /api/media/release`.
 from __future__ import annotations
 
 import logging
+import json
 import select
+import sys
 import tempfile
 from collections import deque
+from functools import lru_cache
 from pathlib import Path
 import os
 import shutil
@@ -56,6 +61,19 @@ _RESTART_DELAY_S = 2.0
 _STALL_RESTART_S = 10.0
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=4)
+def _has_picamera2(python: str) -> bool:
+    """Probe installed system bindings without acquiring the camera."""
+    try:
+        result = subprocess.run(
+            [python, "-c", "from picamera2 import Picamera2; from picamera2.encoders import JpegEncoder"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
@@ -97,6 +115,7 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
                          str(Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "lamp"))
         self._controls_path = Path(os.environ.get("HAL_RPICAM_CONTROLS_PATH") or
                                    str(state_dir / "rpicam-controls.json"))
+        self._focus_status_path = self._controls_path.with_name("autofocus-status.json")
         self._settings = RpicamControls()
         try:
             self._settings = RpicamControls.model_validate_json(self._controls_path.read_text())
@@ -104,6 +123,9 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
             pass
         except (ValueError, OSError) as exc:
             logger.warning("Ignoring invalid saved camera controls: %s", exc)
+        if self._settings.autofocus_interval_s and self._picamera2_python() is None:
+            logger.warning("Saved autofocus pause is unavailable; using continuous autofocus")
+            self._settings = self._settings.model_copy(update={"autofocus_interval_s": 0})
 
         # Persisted controls define the active delivery rate.
         self._active_fps = self._settings.fps
@@ -128,6 +150,14 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
             if self._last_response and self._last_response.frame is not None:
                 return self._last_response.frame.copy()
             return None
+
+    @property
+    def last_frame_snapshot(self):
+        """Return a frame and its monotonic arrival time from the same capture."""
+        with self._lock:
+            if self._last_response and self._last_response.frame is not None:
+                return self._last_response.frame.copy(), self._last_frame_monotonic
+            return None, 0.0
 
     @property
     def last_frame_ts(self) -> float:
@@ -183,6 +213,8 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
         measured = ((len(times) - 1) / (times[-1] - times[0])
                     if fresh and len(times) > 1 and times[-1] > times[0] else 0.0)
         return {"supported": True, "settings": settings,
+                "autofocus_throttle_supported": self._picamera2_python() is not None,
+                "autofocus_status": self._autofocus_status(now),
                 "defaults": RpicamControls().model_dump(),
                 "requested_fps": self._target_fps(), "measured_fps": round(measured, 2),
                 "frame_age_ms": round((now - last) * 1000, 1) if last else None}
@@ -199,6 +231,8 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
                 for key in ("rotation", "hflip", "vflip"):
                     values[key] = getattr(self._settings, key)
             settings = RpicamControls.model_validate(values | patch)
+            if settings.autofocus_interval_s and self._picamera2_python() is None:
+                raise ValueError("Autofocus pause is unavailable for this camera")
             self._controls_path.parent.mkdir(parents=True, exist_ok=True)
             fd, temporary = tempfile.mkstemp(dir=self._controls_path.parent, prefix=".camera-controls-")
             try:
@@ -277,6 +311,30 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
         with self._consumers_lock:
             return self._active_fps if self._active_consumers > 0 else min(self._IDLE_FPS, self._active_fps)
 
+    @staticmethod
+    def _picamera2_python() -> str | None:
+        configured = os.environ.get("HAL_PICAMERA2_PYTHON")
+        if sys.platform != "linux" and not configured:
+            return None
+        python = configured or "/usr/bin/python3"
+        return python if _has_picamera2(python) else None
+
+    def _autofocus_status(self, now: float) -> dict | None:
+        """Only report telemetry from the current, live capture child."""
+        with self._process_lock:
+            proc = self._proc
+            pid = proc.pid if proc is not None else None
+        if pid is None or self._stopped.is_set():
+            return None
+        try:
+            status = json.loads(self._focus_status_path.read_text())
+            if (isinstance(status, dict) and status.get("pid") == pid and
+                    0 <= now - status["updated_monotonic"] < 3):
+                return status
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
     def _spawn(self, fps: int) -> subprocess.Popen:
         width = self._max_width or 1280
         height = self._max_height or 720
@@ -292,10 +350,19 @@ class RpicamVideoCaptureDevice(VideoCaptureDeviceBase):
             "-o", "-",
         ]
         cmd += self._settings.arguments()
+        throttled = self._settings.autofocus_mode == "continuous" and self._settings.autofocus_interval_s > 0
+        if throttled:
+            python = self._picamera2_python()
+            if python is None:
+                raise RuntimeError("Autofocus pause is unavailable for this camera")
+            cmd = [python, str(Path(__file__).with_name("picamera2_capture.py")),
+                   "--width", str(width), "--height", str(height), "--fps", str(fps),
+                   "--settings-json", self._settings.model_dump_json(),
+                   "--status-path", str(self._focus_status_path)]
         # Quarter turns are unsupported by rpicam-vid; orient decoded frames.
         self._logger.info("starting %s at %dx%d@%dfps", cmd[0], width, height, fps)
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
+            cmd, stdout=subprocess.PIPE, stderr=None if throttled else subprocess.DEVNULL, bufsize=0
         )
         rotation = (self._settings.rotation + (self._rotate or 0)) % 360
         self.actual_width, self.actual_height = (height, width) if rotation in (90, 270) else (width, height)

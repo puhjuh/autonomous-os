@@ -16,7 +16,9 @@ host camera goes away, the simulator falls back to the virtual device.
 from __future__ import annotations
 
 import logging
+import os
 import platform
+from pathlib import Path
 import threading
 import time
 
@@ -24,6 +26,7 @@ import cv2
 import numpy as np
 
 from .models import VideoCaptureDeviceInfo, VideoCaptureDeviceResponse
+from .usb_devices import UsbCameraSelection
 from .video_capture_device import VideoCaptureDeviceBase
 
 logger = logging.getLogger("hal.camera.host")
@@ -124,9 +127,42 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
         self._active_consumers = 0
         self._consumers_lock = threading.Lock()
         self.zoom = 1.0
+        self._mount_file = Path.home() / ".local/state/lamp/usb-camera-rotation"
+        self._mount_check = 0.0
+        self._mount_rotation = 0
+        self.applied_mount: int | None = None
         self.actual_width: int | None = None
         self.actual_height: int | None = None
         self.actual_fps: float | None = None
+        self.active_video_device: str | None = None
+        # The Pi runs the host backend with a USB device hint; keep its capture
+        # object alive even if no webcam is connected at startup. Desktop host
+        # camera behavior is unchanged outside Linux USB mode.
+        usb_hint = str(os.environ.get("HAL_CAMERA_DEVICE") or device_info.device_id)
+        self._usb_selection = (UsbCameraSelection() if platform.system() == "Linux"
+            and (usb_hint.startswith("/dev/v4l/") or os.environ.get("HAL_USB_CAMERA_AUTO") == "1") else None)
+        self._open_device = device_info.device_id
+
+    def camera_devices(self):
+        if self._usb_selection is None:
+            return {"supported": False, "devices": [], "selected": None, "active": None}
+        return self._usb_selection.status()
+
+    def select_camera_device(self, camera_id):
+        if self._usb_selection is None:
+            raise ValueError("USB camera selection unavailable")
+        self._usb_selection.select(camera_id)
+        return self.camera_devices()
+
+    def _clear_usb_frame(self):
+        with self._lock:
+            self._last_response = None
+            self._last_frame_monotonic = 0.0
+            self.applied_mount = None
+        self.active_video_device = None
+        self.actual_width = self.actual_height = self.actual_fps = None
+        if self._usb_selection:
+            self._usb_selection.set_active(None)
 
     # --- capture surface -------------------------------------------------
 
@@ -136,6 +172,14 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
             if self._last_response and self._last_response.frame is not None:
                 return self._last_response.frame.copy()
             return None
+
+    @property
+    def last_frame_snapshot(self):
+        """Return a frame and its monotonic arrival time from the same capture."""
+        with self._lock:
+            if self._last_response and self._last_response.frame is not None:
+                return self._last_response.frame.copy(), self._last_frame_monotonic
+            return None, 0.0
 
     @property
     def last_frame_ts(self) -> float:
@@ -173,7 +217,8 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
         # Fail loud here (not in the loop thread): the caller decides whether to
         # fall back to the virtual device, and it can only do that if the
         # failure reaches it.
-        probe_host_camera(self.device_info.device_id)
+        if self._usb_selection is None:
+            probe_host_camera(self.device_info.device_id)
         self._stopped.clear()
         self._thread = threading.Thread(
             target=self._loop, name="HostVideoCaptureDevice loop", daemon=True
@@ -186,12 +231,16 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
-        self._thread = None
+        # Retain a still-running thread so start() cannot race a blocked read.
+        if not t or not t.is_alive():
+            self._thread = None
         self.running = False
+        if self._usb_selection:
+            self._clear_usb_frame()
 
     def _open(self):
         for backend in _backends():
-            cap = cv2.VideoCapture(self.device_info.device_id, backend)
+            cap = cv2.VideoCapture(self._open_device, backend)
             if not cap.isOpened():
                 cap.release()
                 continue
@@ -202,7 +251,18 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._max_width)
             if self._max_height:
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._max_height)
-            if self._fps:
+            if platform.system() == "Linux":
+                device = self._open_device
+                if isinstance(device, int) or (isinstance(device, str) and device.isdigit()):
+                    self.active_video_device = f"/dev/video{device}"
+                elif isinstance(device, str) and device.startswith("/dev/"):
+                    node = os.path.realpath(device)
+                    self.active_video_device = node if os.path.basename(node).startswith("video") else None
+                # UVC raw YUYV is limited to 10 fps at 720p on the head camera.
+                # Negotiate MJPEG after dimensions and reapply on every reopen.
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                cap.set(cv2.CAP_PROP_FPS, self._fps or 30)
+            elif self._fps:
                 cap.set(cv2.CAP_PROP_FPS, self._fps)
             self.actual_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or None
             self.actual_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or None
@@ -210,13 +270,29 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
             self.actual_fps = fps if fps > 0 else float(self._fps or 15)
             logger.info(
                 "Host webcam opened (device=%s, %sx%s @ %.1ffps)",
-                self.device_info.device_id,
+                self._open_device,
                 self.actual_width,
                 self.actual_height,
                 self.actual_fps,
             )
             return cap
         return None
+
+    def _orient(self, frame: np.ndarray, now: float) -> np.ndarray:
+        # The local dashboard atomically replaces this setting with tracking off.
+        # Keep the last valid correction if a read fails during capture.
+        if now >= self._mount_check:
+            self._mount_check = now + 0.15
+            try:
+                with self._mount_file.open("rb") as stream:
+                    value = stream.read(8).strip()
+                if value in (b"0", b"180"):
+                    self._mount_rotation = int(value)
+            except OSError:
+                pass
+        if self._mount_rotation == 180:
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        return frame
 
     def _apply_zoom(self, frame: np.ndarray) -> np.ndarray:
         z = self.zoom
@@ -231,13 +307,38 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
     def _loop(self) -> None:
         cap = None
         last_good = 0.0
+        opened_camera = None
+        next_discovery = 0.0
         try:
             while not self._stopped.is_set():
+                now = time.monotonic()
+                selection = self._usb_selection
+                if selection and (cap is None or now >= next_discovery):
+                    next_discovery = now + 0.75
+                    desired = selection.desired()
+                    if desired != opened_camera:
+                        if cap is not None:
+                            cap.release()
+                            cap = None
+                        self._clear_usb_frame()
+                        opened_camera = desired
+                    if desired is None:
+                        self._stopped.wait(0.5)
+                        continue
+                    self._open_device = desired.id
                 if cap is None:
-                    cap = self._open()
+                    try:
+                        cap = self._open()
+                    except (cv2.error, OSError):
+                        logger.exception("Host webcam open failed")
+                        cap = None
                     if cap is None:
-                        logger.warning("Host webcam unavailable; retrying in 2s")
-                        self._stopped.wait(2.0)
+                        logger.warning("Host webcam unavailable; retrying")
+                        if selection and opened_camera:
+                            selection.failed(opened_camera)
+                            self._clear_usb_frame()
+                            opened_camera = None
+                        self._stopped.wait(0.5 if selection else 2.0)
                         continue
                     last_good = time.monotonic()
                 ok, frame = cap.read()
@@ -253,16 +354,26 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
                     )
                     cap.release()
                     cap = None
+                    if selection and opened_camera:
+                        selection.failed(opened_camera)
+                        self._clear_usb_frame()
+                        opened_camera = None
                     self._stopped.wait(0.5)
                     continue
+                if self._stopped.is_set():
+                    break
                 last_good = time.monotonic()
+                frame = self._orient(frame, last_good)
                 frame = self._apply_zoom(frame)
                 response = VideoCaptureDeviceResponse(
                     frame=frame, frame_description="Host webcam frame"
                 )
                 with self._lock:
                     self._last_response = response
+                    self.applied_mount = self._mount_rotation
                     self._last_frame_monotonic = time.monotonic()
+                if selection and opened_camera:
+                    selection.set_active(opened_camera)
                 for callback in list(self.callbacks):
                     try:
                         callback(self.device_info, response)
@@ -276,3 +387,5 @@ class HostVideoCaptureDevice(VideoCaptureDeviceBase):
             if cap is not None:
                 cap.release()
             self.running = False
+            if self._usb_selection:
+                self._clear_usb_frame()

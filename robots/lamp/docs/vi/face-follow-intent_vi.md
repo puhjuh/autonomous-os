@@ -1,0 +1,7 @@
+# Theo dõi khuôn mặt
+
+Khi bắt đầu mỗi phiên, tiến trình điều khiển nạp `robots/lamp/face_follow_intent.py` từ thư mục autonomous-os bên cạnh lamp-sim. Mô-đun nhận khung hình đã phát hiện khuôn mặt kèm thời điểm chụp và trả về độ điều chỉnh theo chiều cao và tầm với. Mô-đun không truy cập mạng hay thiết bị.
+
+M3 xoay ngang. M5 điều chỉnh độ cao. M1 điều chỉnh tầm với so với vị trí ban đầu. Giữ khoảng cách bình thường trong ba lần chụp ổn định. Khi khuôn mặt nhỏ đi, đèn vươn về trước. Khi khuôn mặt lớn lên, đèn lùi lại. Ở vị trí thu ngắn nhất, tay đèn không thể lùi thêm. Kích thước khuôn mặt phụ thuộc vào từng người và góc nhìn nên chỉ ước tính được khoảng cách. Mỗi khung hình chọn khuôn mặt hợp lệ lớn nhất. Nếu bằng nhau, ưu tiên vị trí gần lần trước. Mốc kích thước đầu tiên được giữ đến hết phiên.
+
+Có thể chỉnh ngưỡng nhiễu, dung sai hình dạng và hệ số tầm với trong FaceIntent. Bảng điều khiển lưu tốc độ tối đa và thời gian tăng tốc theo đường cong bậc hai cho từng tay. Tốc độ mặc định là 1.000 vòng/phút, có thể chọn tới 1.330 vòng/phút. Camera xử lý tối đa 12 lần phát hiện mỗi giây. Vòng tròn và độ lệch dùng cùng khung hình với động cơ. Hai trục dùng đường cong u(2 − u) và dừng ở một phần tư ngưỡng bắt đầu. Tốc độ thực tế còn phụ thuộc vào sai lệch, hành trình còn lại và quãng đường phanh. Khi mất tín hiệu khuôn mặt, chuyển động tạm dừng. Tiến trình điều khiển quản lý các mốc hành trình, kiểm tra phản hồi và xử lý lệnh dừng.

@@ -1,6 +1,7 @@
 declare const __WEB_VERSION__: string;
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 import { logout } from "@/lib/api";
 import { useTheme } from "@/lib/useTheme";
 import { usePolling } from "../../hooks/usePolling";
@@ -819,9 +820,14 @@ export default function Monitor() {
                 const url = scene === "off" ? `${HW}/scene/off` : `${HW}/scene`;
                 const opts: RequestInit = { method: "POST", headers: { "Content-Type": "application/json" } };
                 if (scene !== "off") opts.body = JSON.stringify({ scene });
-                fetch(url, opts).then((r) => r.json()).then((res) => {
-                  if (res.status === "ok") setSceneInfo((prev) => prev ? { ...prev, active: scene === "off" ? undefined : scene } : prev);
-                }).catch(() => {});
+                fetch(url, opts).then(async (response) => {
+                  const result = await response.json();
+                  if (!response.ok || result.status !== "ok") {
+                    toast.error(typeof result.detail === "string" ? result.detail : "Could not apply the scene.");
+                    return;
+                  }
+                  setSceneInfo((prev) => prev ? { ...prev, active: scene === "off" ? undefined : scene } : prev);
+                }).catch(() => toast.error("Could not apply the scene."));
               }}
               onMicMutedChange={(muted) => {
                 // Commit on HAL's ack (ms) so the toggle flips immediately instead

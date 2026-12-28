@@ -24,6 +24,9 @@ def camera(tmp_path, monkeypatch):
     {"awb": "invalid"}, {"flicker_hz": 55}, {"hdr": True}, {"unknown": 1},
     {"rotation": 45}, {"rotation": "90"}, {"rotation": False},
     {"rotation": 90.0}, {"hflip": 1}, {"vflip": "true"},
+    {"autofocus_interval_s": -1}, {"autofocus_interval_s": 31},
+    {"autofocus_interval_s": True}, {"autofocus_interval_s": 1.5},
+    {"autofocus_interval_s": "3"},
 ])
 def test_invalid_settings_do_not_mutate_or_persist(camera, patch):
     before = camera.get_controls()["settings"]
@@ -73,6 +76,77 @@ def test_idle_capture_does_not_exceed_selected_rate(camera):
     assert camera._target_fps() == 2
     camera.acquire_consumer()
     assert camera._target_fps() == 2
+
+
+def test_autofocus_pause_persists_without_enabling_and_reset_restores_continuous(camera, monkeypatch):
+    monkeypatch.setattr(RpicamVideoCaptureDevice, "_picamera2_python", staticmethod(lambda: "/usr/bin/python3"))
+    result = camera.set_controls({"autofocus_interval_s": 3, "rotation": 180})
+    assert result["autofocus_throttle_supported"] is True
+    restored = RpicamVideoCaptureDevice(VideoCaptureDeviceInfo(device_id="csi"))
+    assert restored.get_controls()["settings"]["autofocus_interval_s"] == 3
+    assert camera._thread is None
+    reset = camera.set_controls({"reset": True})["settings"]
+    assert reset["autofocus_interval_s"] == 0
+    assert reset["rotation"] == 180
+
+
+def test_unsupported_autofocus_pause_is_rejected_before_persistence(camera, monkeypatch):
+    monkeypatch.setattr(RpicamVideoCaptureDevice, "_picamera2_python", staticmethod(lambda: None))
+    before = camera.get_controls()["settings"]
+    with pytest.raises(ValueError, match="unavailable"):
+        camera.set_controls({"autofocus_interval_s": 3})
+    assert camera.get_controls()["settings"] == before
+    assert not camera._controls_path.exists()
+    assert not camera._rate_changed.is_set()
+
+
+@pytest.mark.parametrize("mode,interval,helper", [
+    ("continuous", 3, True), ("continuous", 0, False),
+    ("manual", 3, False), ("auto", 3, False),
+])
+def test_throttled_capture_uses_system_helper_only_when_active(camera, monkeypatch, mode, interval, helper):
+    import json
+    monkeypatch.setattr(RpicamVideoCaptureDevice, "_picamera2_python", staticmethod(lambda: "/usr/bin/python3"))
+    camera.set_controls({"autofocus_mode": mode, "autofocus_interval_s": interval,
+                         "exposure_compensation": 1.5, "gain": 3.3, "flicker_hz": 60})
+    popen = Mock()
+    monkeypatch.setattr("hal.drivers.camera.rpicam_capture_device.subprocess.Popen", popen)
+    camera._spawn(5)
+    args = popen.call_args.args[0]
+    if helper:
+        assert args[0] == "/usr/bin/python3"
+        assert args[1].endswith("picamera2_capture.py")
+        settings = json.loads(args[args.index("--settings-json") + 1])
+        assert settings["autofocus_interval_s"] == 3
+        assert settings["gain"] == 3.3
+        assert settings["exposure_compensation"] == 1.5
+        assert settings["flicker_hz"] == 60
+        assert args[args.index("--fps") + 1] == "5"
+    else:
+        assert "--autofocus-mode" in args
+        assert "--settings-json" not in args
+
+
+def test_focus_telemetry_rejects_stale_or_other_process_status(camera, monkeypatch):
+    import json
+    camera._proc = Mock(pid=123)
+    monkeypatch.setattr("hal.drivers.camera.rpicam_capture_device.time.monotonic", lambda: 10.0)
+    camera._focus_status_path.write_text(json.dumps({"pid": 123, "updated_monotonic": 9.5, "cycles_started": 2}))
+    assert camera.get_controls()["autofocus_status"]["cycles_started"] == 2
+    camera._focus_status_path.write_text(json.dumps({"pid": 124, "updated_monotonic": 9.5}))
+    assert camera.get_controls()["autofocus_status"] is None
+    camera._focus_status_path.write_text(json.dumps({"pid": 123, "updated_monotonic": 6.0}))
+    assert camera.get_controls()["autofocus_status"] is None
+
+
+def test_unavailable_saved_pause_does_not_prevent_capture_start(camera, monkeypatch):
+    monkeypatch.setattr(RpicamVideoCaptureDevice, "_picamera2_python", staticmethod(lambda: None))
+    saved = RpicamControls(autofocus_interval_s=3, rotation=180).model_dump_json()
+    camera._controls_path.write_text(saved)
+    restored = RpicamVideoCaptureDevice(VideoCaptureDeviceInfo(device_id="csi"))
+    assert restored.get_controls()["settings"]["autofocus_interval_s"] == 0
+    assert restored.get_controls()["settings"]["rotation"] == 180
+    assert camera._controls_path.read_text() == saved
 
 
 def test_failed_persistence_leaves_active_settings_unchanged(camera, monkeypatch):

@@ -13,7 +13,7 @@ import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 import hal.app_state as state
 from hal.config import AUDIO_INPUT_ALSA, TTS_SPEED, TTS_VOICE, TTS_INSTRUCTIONS
@@ -294,7 +294,87 @@ def get_voices(provider: Optional[str] = None, lang: Optional[str] = None):
     return {"provider": provider, "voices": ["alloy", "ash", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer"]}
 
 
+def _reply_suppressed(req):
+    """Honor speaker mute and temporary speech-only quiet mode."""
+    if state._speaker_muted:
+        return True
+    if getattr(req, "prerender", False):
+        return False
+    check = getattr(state.tts_service, "_speech_suppressed", None)
+    if not callable(check) or not check():
+        return False
+    report = getattr(state.tts_service, "_report_unspoken_reply", None)
+    if callable(report):
+        report(req.text, req.realtime_feedback)
+    return True
+
+
+_voice_cue_lock = threading.Lock()
+
+
+def _voice_cue_current(kind, capture_id, ready_id=None):
+    """Recheck current local state immediately before playing a queued cue."""
+    if (getattr(state, "_speaker_muted", False) or getattr(state, "_mic_muted", False)
+            or getattr(state, "_hw_mic_switch_muted", False) or getattr(state, "_sleeping", False)
+            or getattr(state, "_tts_speaking", False)):
+        return False
+    service = state.voice_service
+    if not service or not service.available:
+        return False
+    current_id, addressed = getattr(service, "capture_status", (None, False))
+    emotion = getattr(state, "_current_emotion", None)
+    if kind == "listening":
+        relevant = bool(ready_id and not current_id and emotion != "thinking"
+                        and getattr(service, "wake_ready_id", None) == ready_id)
+    else:
+        relevant = emotion == "thinking" and not (current_id and addressed)
+    if not relevant:
+        return False
+    music = state.music_service
+    if music and (getattr(music, "streaming", False) or getattr(music, "playing", False)):
+        return False
+    from hal.routes.display import video_active
+    return not video_active()
+
+
+@router.post("/voice/cue", response_model=StatusResponse)
+async def voice_cue(request: Request):
+    """Play a short local eye-state cue without blocking voice capture."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Local requests only")
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Invalid cue")
+    kind = payload.get("kind") if isinstance(payload, dict) else None
+    capture_id = payload.get("capture_id") if isinstance(payload, dict) else None
+    ready_id = payload.get("ready_id") if isinstance(payload, dict) else None
+    if kind not in ("listening", "thinking") or (capture_id is not None and
+            (not isinstance(capture_id, str) or len(capture_id) > 64)) or (ready_id is not None and
+            (not isinstance(ready_id, str) or len(ready_id) > 64)):
+        raise HTTPException(400, "Invalid cue")
+    play = getattr(state.tts_service, "play_voice_cue", None)
+    if not callable(play) or not _voice_cue_current(kind, capture_id, ready_id):
+        return {"status": "skipped"}
+    if not _voice_cue_lock.acquire(blocking=False):
+        return {"status": "skipped"}
+    state.invalidate_local_wake(revoke_focus=False)
+    def work():
+        try:
+            if _voice_cue_current(kind, capture_id, ready_id):
+                play(kind)
+        finally:
+            _voice_cue_lock.release()
+    try:
+        threading.Thread(target=work, name="eye-voice-cue", daemon=True).start()
+    except Exception:
+        _voice_cue_lock.release()
+        raise
+    return {"status": "ok"}
+
+
 @router.post("/voice/speak", response_model=StatusResponse)
+@state.serialized_audio_operation
 def speak_text(req: SpeakRequest):
     """Synthesize text to speech and play through the speaker."""
     if not state.tts_service:
@@ -303,14 +383,17 @@ def speak_text(req: SpeakRequest):
             503,
             "TTS not initialized -- call /voice/start first or check config has llm_api_key + llm_base_url",
         )
-    if state._speaker_muted:
-        state.logger.info("POST /voice/speak: suppressed -- speaker muted (text='%s')", req.text[:80])
+    if _reply_suppressed(req):
+        state.logger.info("POST /voice/speak: speech suppressed")
         return {"status": "suppressed"}
     if state.music_service and state.music_service.streaming:
         state.logger.info(
             "POST /voice/speak: rejected -- music is playing (text='%s')", req.text[:80]
         )
         raise HTTPException(409, "Speaker busy -- music is playing")
+    from hal.routes.display import video_active
+    if video_active():
+        raise HTTPException(409, "Speaker busy -- video is playing")
 
     # Optional provider hot-swap for web TTS preview (test before saving config).
     # Only swap when something actually changed -- comparing values instead of
@@ -415,6 +498,7 @@ def realtime_history(req: RealtimeHistoryRequest):
 
 
 @router.post("/voice/speak-queue", response_model=StatusResponse)
+@state.serialized_audio_operation
 def speak_queue_text(req: SpeakRequest):
     """Speak text, queueing if TTS is currently busy.
 
@@ -433,12 +517,15 @@ def speak_queue_text(req: SpeakRequest):
     if not state.tts_service:
         state.logger.error("POST /voice/speak-queue: tts_service is None (not initialized)")
         raise HTTPException(503, "TTS not initialized")
-    if state._speaker_muted:
-        state.logger.info("POST /voice/speak-queue: suppressed -- speaker muted")
+    if _reply_suppressed(req):
+        state.logger.info("POST /voice/speak-queue: speech suppressed")
         return {"status": "suppressed"}
     if state.music_service and state.music_service.streaming:
         state.logger.info("POST /voice/speak-queue: rejected -- music is playing")
         raise HTTPException(409, "Speaker busy -- music is playing")
+    from hal.routes.display import video_active
+    if video_active():
+        raise HTTPException(409, "Speaker busy -- video is playing")
     if not state.tts_service.available:
         raise HTTPException(503, "TTS not available")
     if req.voice:
@@ -472,8 +559,13 @@ def stop_tts():
 def mute_mic():
     """Mute mic -- stop voice pipeline and sound perception."""
     if state._mic_muted:
+        # An explicit mute owns an already scene-muted microphone too.
+        if state.always_awake_enabled() and not state._mic_manual_override:
+            state._mic_manual_override = True
+            state._persist_mic_state()
         return {"status": "already_muted"}
     state._mic_muted = True
+    state.invalidate_local_wake()
     state._mic_manual_override = True
     # LED + sidecar BEFORE the pipeline teardown: voice_service.stop() can
     # block for seconds (session teardown), and the mute feedback must not
@@ -613,6 +705,72 @@ async def mic_level_stream(request: Request):
     )
 
 
+@router.get("/voice/dev-vad")
+def dev_vad(request: Request):
+    """Local aggregate diagnostic counters; never includes audio or text."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Local requests only")
+    service = state.voice_service
+    diagnostics = getattr(service, "dev_vad", None)
+    value = diagnostics.snapshot() if diagnostics is not None else {}
+    silero = getattr(service, "_silero_vad", None)
+    webrtc = getattr(service, "_webrtc_vad", None)
+    value["silero_configured"] = silero is not None
+    value["silero_available"] = bool(getattr(silero, "available", False))
+    value["webrtc_configured"] = webrtc is not None
+    value["webrtc_available"] = bool(getattr(webrtc, "available", False))
+    detector = getattr(service, "_local_wake", None)
+    snapshot = getattr(detector, "snapshot", None)
+    wake = snapshot() if callable(snapshot) else {"state": "off"}
+    value["local_wake_state"] = wake.get("state", "off")
+    value["local_wake_enabled"] = detector is not None
+    allowed = getattr(service, "_local_wake_allowed", None)
+    value["local_wake_accepting_audio"] = bool(
+        detector is not None and wake.get("state") == "running"
+        and callable(allowed) and allowed())
+    for key in ("frames", "processed", "drops", "hits"):
+        value["local_wake_" + key] = int(wake.get(key, 0))
+    return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/voice/dev-waveform")
+def dev_waveform(request: Request):
+    """Local-only transient shape of the current authorized mic capture."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Local requests only")
+    service = state.voice_service
+    preview = getattr(service, "dev_waveform", None)
+    current_id, addressed = getattr(service, "capture_status", (None, False))
+    blocked = (not service or not service.available or getattr(state, "_mic_muted", False) or
+               getattr(state, "_hw_mic_switch_muted", False) or getattr(state, "_sleeping", False) or
+               getattr(state, "_tts_speaking", False))
+    points = preview.snapshot(current_id, addressed) if preview and not blocked else None
+    # The capture could end between snapshot and response: recheck the exact ID.
+    if not points or getattr(service, "capture_status", (None, False)) != (current_id, True):
+        current_id, points = None, None
+    return JSONResponse({"capture_id": current_id, "waveform": points},
+                        headers={"Cache-Control": "no-store"})
+
+
+@router.get("/voice/dev-transcript")
+def dev_transcript(request: Request):
+    """Local-only ephemeral STT preview for the physical eye."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Local requests only")
+    preview = getattr(state.voice_service, "dev_transcript", None)
+    if preview is None:
+        value = {"text": "", "final": False}
+    else:
+        from hal.routes.display import video_active
+        if (getattr(state, "_mic_muted", False) or
+                getattr(state, "_hw_mic_switch_muted", False) or
+                getattr(state, "_sleeping", False) or
+                getattr(state, "_tts_speaking", False) or video_active()):
+            preview.clear()
+        value = preview.snapshot()
+    return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/voice/status", response_model=VoiceStatusResponse)
 def voice_status():
     """Get voice pipeline status."""
@@ -623,11 +781,38 @@ def voice_status():
             "has_sd": state.tts_service._sd is not None,
             "provider": getattr(state.tts_service, "_provider", "unknown"),
         }
+    capture_id, capture_addressed = (getattr(state.voice_service, "capture_status", (None, False))
+                                     if state.voice_service else (None, False))
+    ready_id = getattr(state.voice_service, "wake_ready_id", None) if state.voice_service else None
+    ready = getattr(state.voice_service, "wake_ready", None)
+    if (state._mic_muted or state._hw_mic_switch_muted or state._sleeping
+            or state._tts_speaking or state._current_emotion == "thinking"):
+        if ready and (capture_id or ready_id):
+            ready.cancel(capture_id or ready_id)
+        ready_id = None
+    elif capture_id:
+        # Capture start already invalidates old readiness. A delayed status
+        # request must not erase a new ready event after capture has ended.
+        ready_id = None
+    if ready_id and (getattr(state.voice_service, "capture_status", (None, False)) != (None, False)
+                     or getattr(state.voice_service, "wake_ready_id", None) != ready_id):
+        # A capture may have begun after the first snapshots were taken.
+        ready_id = None
+    countdown = getattr(state.voice_service, "wake_ready_countdown", None) if ready_id else None
+    if (not countdown or countdown[0] != ready_id or
+            getattr(state.voice_service, "capture_status", (None, False)) != (None, False) or
+            getattr(state.voice_service, "wake_ready_id", None) != ready_id):
+        ready_id, countdown = None, None
     return {
         "voice_available": state.voice_service is not None and state.voice_service.available
         if state.voice_service
         else False,
         "voice_listening": state.voice_service.listening if state.voice_service else False,
+        "voice_capture_id": capture_id,
+        "voice_ready_id": ready_id,
+        "voice_ready_remaining_s": countdown[1] if countdown else None,
+        "voice_ready_duration_s": countdown[2] if countdown else None,
+        "voice_capture_addressed": bool(capture_addressed),
         "tts_available": state.tts_service is not None and state.tts_service.available
         if state.tts_service
         else False,

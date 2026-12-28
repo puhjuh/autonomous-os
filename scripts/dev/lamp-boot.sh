@@ -20,11 +20,21 @@ case "${1:-start}" in
     case "$component" in
       hal)
         # CSI cameras are selected by libcamera, not a /dev/video index.
-        if [[ "${HAL_SIM_CAMERA_DRIVER:-host}" != "rpicam" ]]; then
-          camera_device="/dev/video${HAL_CAMERA_INDEX:-0}"
-          for ((i=0;i<10;i++)); do [[ -e "$camera_device" ]] && break; sleep 1; done
-          [[ -e "$camera_device" ]] || echo "Camera $camera_device unavailable; starting HAL with its media fallback." >&2
+        # A missing USB camera must not prevent HAL voice/audio from starting.
+        if [[ "${HAL_SIM_CAMERA_DRIVER:-host}" != "rpicam" && ( -n "${HAL_CAMERA_DEVICE:-}" || -z "${HAL_CAMERA_NAME:-}" ) ]]; then
+          startup_camera="$(/usr/bin/python3 "$HOME/.local/share/lamp-startup/select_camera.py" "${HAL_CAMERA_DEVICE:-}")"
+          if [[ -n "$startup_camera" ]]; then
+            export HAL_CAMERA_NAME="$startup_camera"
+            startup_video_node="$(readlink -f "$startup_camera")"
+            if [[ "$startup_video_node" =~ /video([0-9]+)$ ]]; then export HAL_CAMERA_INDEX="${BASH_REMATCH[1]}"; fi
+          elif [[ -n "${HAL_CAMERA_DEVICE:-}" ]]; then
+            # Keep explicit missing hardware distinct from an unrelated /dev/video0.
+            export HAL_CAMERA_NAME="$HAL_CAMERA_DEVICE" HAL_CAMERA_INDEX=9999
+            echo "No unique USB camera for $HAL_CAMERA_DEVICE; starting remaining HAL services" >&2
+          fi
         fi
+        # Keep the USB capture object alive even when no camera is attached.
+        if [[ "${HAL_SIM_CAMERA_DRIVER:-host}" == "host" ]]; then export HAL_USB_CAMERA_AUTO=1; fi
         cd "$OS_REPO/hal"
         exec .venv/bin/uvicorn hal.server:app --host 0.0.0.0 --port 5001
         ;;

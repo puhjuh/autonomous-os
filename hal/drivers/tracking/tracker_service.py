@@ -33,10 +33,13 @@ import numpy as np
 import numpy.typing as npt
 
 from hal import app_state
+from hal.config import YUNET_CONFIDENCE_THRESHOLD
 from hal.drivers.tracking import constants as C
+from hal.drivers.tracking.controls import TrackingControls, TrackingControlStore
 from hal.drivers.tracking.affect import AffectState
 from hal.safety.policy import cap_speed_dps
 from hal.drivers.tracking.detection import ObjectDetector
+from hal.drivers.tracking import face_selection
 from hal.drivers.tracking.box_stability import BoxSmoother, DetectionResult, corrected_tracker
 from hal.drivers.tracking.filters import AlphaBetaFilter2D, PID, soft_deadband
 from hal.drivers.tracking.servo_follow import ServoFollower
@@ -51,8 +54,89 @@ logger = logging.getLogger(__name__)
 
 # Retries after the tracker+detector both lose the target (search sweep between).
 MAX_TRACKING_RETRIES = 4
+# A prior good result may remain visible while a new frame is processed.
+# Its backend-arrival timestamp bounds how long it can be reused.
+MAX_FACE_MEASUREMENT_AGE = 0.35
+FACE_RELOCK_TIMEOUT_S = 2.5
+FACE_PENDING_GRACE_S = 1.0
+
+
+def _face_relock_due(elapsed, pending, in_flight):
+    # Do not overlap a detector thread or interrupt a candidate confirmation.
+    return (not in_flight and elapsed >= FACE_RELOCK_TIMEOUT_S
+            and (not pending or elapsed >= FACE_RELOCK_TIMEOUT_S+FACE_PENDING_GRACE_S))
 
 _TRACKING_MOTORS = ("base_yaw", "base_pitch", "elbow_pitch", "wrist_pitch")
+
+
+def _face_measurement(bbox, width, height, confidence, captured, *, edge=False):
+    """Construct a complete frame-bound observation, or reject bad input."""
+    if not isinstance(bbox, (tuple, list)) or len(bbox) != 4:
+        return None
+    values = (*bbox, width, height, confidence, captured)
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+        return None
+    x, y, bw, bh = bbox
+    if (width <= 0 or height <= 0 or bw <= 0 or bh <= 0 or captured <= 0
+            or (not edge and (x < 0 or y < 0 or x + bw > width or y + bh > height))
+            or not 0 <= confidence <= 1):
+        return None
+    return (tuple(bbox), width, height, confidence, captured)
+
+
+def _trusted_face_measurement(state, bbox, width, height, confidence, captured,
+                              bbox_ratio, bbox_untrusted, detector_age, *, edge=False):
+    if (state.target_label != "face" or bbox_untrusted
+            or not isinstance(confidence, (int, float)) or not math.isfinite(confidence)
+            or confidence < C.SERVO_MIN_CONF or detector_age >= C.STOP_NO_YOLO_S
+            or (bbox_ratio > 0.95 and detector_age >= 3.0)
+            or (detector_age >= C.TRUST_TRACKER_S and confidence < C.TRACKER_TRUST_CONF)):
+        return None
+    return _face_measurement(bbox, width, height, confidence, captured, edge=edge)
+
+
+def _aim_box(raw, display, width, height):
+    """Keep the preview midpoint and raw size together on one capture."""
+    for x, y, w, h in (raw, display):
+        if not (0 < w <= width and 0 < h <= height and
+                -.4*w <= x <= width-.6*w and -.4*h <= y <= height-.6*h):
+            return None
+    x, y, w, h = raw
+    u, v, p, q = display
+    # A jump under debounce can leave the preview at the previous face.
+    if abs(x+w/2-u-p/2) > .5*min(w,p) or abs(y+h/2-v-q/2) > .5*min(h,q):
+        return None
+    return tuple(display)
+
+
+def _invalidate_face_measurement(state):
+    """Clear observations and prevent in-flight work from republishing them."""
+    with state.measurement_lock:
+        state.measurement_generation += 1
+        state.face_measurement = None
+        state.face_aim = None
+        state.face_visible = False
+
+
+def _publish_face_measurement(state, generation, sample, aim=None):
+    """Reject an inference completed after loss or tracker reinitialization."""
+    with state.measurement_lock:
+        if state.measurement_generation == generation:
+            state.face_measurement = sample
+            state.face_aim = aim
+            state.face_visible = aim is not None or sample is not None
+
+
+def _capture_for_tracking(camera_capture):
+    """Pair the frame with its timestamp, or mark an old backend untrusted."""
+    snapshot = getattr(camera_capture, "last_frame_snapshot", None)
+    if snapshot is not None:
+        frame, timestamp = snapshot
+        return frame, timestamp, True
+    # Preserve existing simulator behavior for old backends, but do not
+    # expose their independently-read values for physical motor control.
+    timestamp = getattr(camera_capture, "last_frame_ts", 0.0)
+    return camera_capture.last_frame, timestamp, False
 
 
 @dataclass
@@ -63,6 +147,12 @@ class TrackingState:
     bbox: Optional[Tuple[int, int, int, int]] = None
     display_bbox: Optional[Tuple[int, int, int, int]] = None
     confidence: Optional[float] = None
+    # One immutable observation ties the box to the frame that produced it.
+    face_measurement: Optional[tuple] = None
+    face_aim: Optional[tuple] = None
+    face_visible: bool = False
+    measurement_lock: threading.Lock = field(default_factory=threading.Lock)
+    measurement_generation: int = 0
     low_confidence_frames: int = 0
     running: threading.Event = field(default_factory=threading.Event)
     thread: Optional[threading.Thread] = None
@@ -73,6 +163,9 @@ class TrackerService:
 
     def __init__(self):
         self._state = TrackingState()
+        self._recent_face = None
+        self._face_stage = "idle"
+        self._controls = TrackingControlStore()
         self._lock = threading.Lock()
         # Serializes start() so two near-simultaneous /servo/track requests don't
         # both enter detect_object (5-7s) and end up spawning two tracking
@@ -80,6 +173,9 @@ class TrackerService:
         self._start_lock = threading.Lock()
         self._watch_stop = threading.Event()
         self._watch_stop.set()
+        self._watch_wake = threading.Event()
+        self._face_reacquire_generation = 0
+        self._face_reacquire_applied = 0
         self._watch_thread = None
         self.last_error: str = ""
         self._yaw_pid = PID(C.PID_YAW_KP, C.PID_YAW_KI, C.PID_YAW_KD)
@@ -97,6 +193,22 @@ class TrackerService:
     def is_tracking(self) -> bool:
         return self._state.running.is_set() or not self._watch_stop.is_set()
 
+    def get_controls(self) -> dict:
+        return {"supported": True, "settings": self._controls.get().model_dump(),
+                "defaults": TrackingControls().model_dump(),
+                "face_detection_confidence": max(face_selection.ACQUIRE, YUNET_CONFIDENCE_THRESHOLD),
+                "face_switch_seconds": face_selection.SWITCH_SECONDS,
+                "face_lock_priority": True,
+                "face_jump_guard": True,
+                "face_acquisition": "yunet",
+                "face_stage": self._face_stage,
+                "face_person_check": face_selection.person_available(self._detector),
+                "face_handoff_seconds": face_selection.HANDOFF_SECONDS}
+
+    def set_controls(self, patch: dict) -> dict:
+        self._controls.set(patch)
+        return self.get_controls()
+
     def set_affect(self, name: str, intensity: float = 1.0,
                    transition_s: float = 0.5) -> None:
         """Set tracking style without starting tracking or changing its target."""
@@ -113,7 +225,7 @@ class TrackerService:
     @property
     def status(self) -> dict:
         s = self._state
-        locked = s.running.is_set()
+        locked = s.running.is_set() and (s.target_label != "face" or s.face_visible)
         return {
             "tracking": self.is_tracking,
             "searching": self.is_tracking and not locked,
@@ -123,9 +235,38 @@ class TrackerService:
             "affect": self._affect.status,
         }
 
+    @property
+    def face_measurement(self) -> Optional[dict]:
+        return self._measurement(False)
+
+    @property
+    def face_aim(self) -> Optional[dict]:
+        return self._measurement(True)
+
+    def _measurement(self, aim):
+        """Return one atomic observation, with age measured on the Pi clock."""
+        state = self._state
+        with state.measurement_lock:
+            sample = state.face_aim if aim else state.face_measurement
+            if not state.running.is_set() or state.target_label != "face" or sample is None:
+                return None
+        if aim:
+            sample, raw = sample
+        bbox, width, height, confidence, captured = sample
+        age = time.monotonic() - captured
+        if (not math.isfinite(age) or age < 0 or age > MAX_FACE_MEASUREMENT_AGE
+                or not state.running.is_set() or self._state is not state):
+            return None
+        return {**({"raw_bbox": list(raw)} if aim else {}),
+                "bbox": list(bbox), "width": width, "height": height,
+                "confidence": confidence, "captured_monotonic": captured,
+                "age_seconds": age}
+
     def detect_object(self, frame: npt.NDArray[np.uint8], target: str,
                       strict: bool = True) -> Optional[Tuple[int, int, int, int]]:
         """Detect an object by name — see detection.ObjectDetector.detect."""
+        if target == "face":
+            return face_selection.detect(frame)
         return self._detector.detect(frame, target, strict=strict)
 
     def start(
@@ -161,6 +302,7 @@ class TrackerService:
             if target_label.strip().lower() in {"face", "human face", "khuôn mặt", "mặt"}:
                 self._state = TrackingState(target_label=target_label)
                 self._watch_stop.clear()
+                self._watch_wake.clear()
                 self._watch_thread = threading.Thread(
                     target=self._watch_face,
                     args=(bbox, target_label, camera_capture, animation_service),
@@ -175,17 +317,51 @@ class TrackerService:
     def _watch_face(self, bbox, target_label, camera_capture, animation_service):
         """Reacquire after a completed session; never overlap tracker workers."""
         while not self._watch_stop.is_set():
+            self._watch_wake.clear()
+            with self._lock:
+                generation = self._face_reacquire_generation
+                if generation != self._face_reacquire_applied:
+                    # External yaw changed the camera coordinate system. The
+                    # old image anchor must not veto a new, verified face.
+                    # The preceding worker has joined before this point.
+                    self._recent_face = None
+                    self._face_reacquire_applied = generation
             try:
                 self._start_locked(bbox, target_label, camera_capture, animation_service)
             except Exception:
                 logger.exception("Face acquisition failed; will retry")
             bbox = None
-            thread = self._state.thread
+            with self._lock:
+                state = self._state
+                # A request during camera settle/initialization cannot reuse
+                # a pre-turn snapshot. Stop that worker before starting again.
+                if generation != self._face_reacquire_generation:
+                    _invalidate_face_measurement(state)
+                    state.running.clear()
+                thread = state.thread
             if thread is not None:
                 while thread.is_alive() and not self._watch_stop.is_set():
                     thread.join(timeout=0.2)
-            if self._watch_stop.wait(2.0):
+            if self._watch_stop.is_set():
                 break
+            self._watch_wake.wait(.75)
+
+    def request_face_reacquire(self) -> bool:
+        """Wake the existing face watcher, invalidating its old box only.
+
+        No new tracking session or motor command is started by this request.
+        The existing watcher serializes closure and fresh camera acquisition.
+        """
+        with self._lock:
+            state = self._state
+            if self._watch_stop.is_set() or state.target_label != "face":
+                return False
+            self._face_reacquire_generation += 1
+            _invalidate_face_measurement(state)
+            state.running.clear()
+            self._watch_wake.set()
+        logger.info("Face reacquisition requested after external yaw")
+        return True
 
     def _start_locked(
         self,
@@ -240,6 +416,8 @@ class TrackerService:
                     return False
                 t_yolo0 = time.perf_counter()
                 bbox = self.detect_object(frame, target_label)
+                if target_label == "face":
+                    self._face_stage = "initial box" if bbox else "no validated face"
                 t_yolo_ms = (time.perf_counter() - t_yolo0) * 1000
                 if bbox is None:
                     self.last_error = f"'{target_label}' not found in frame"
@@ -298,6 +476,7 @@ class TrackerService:
     def stop(self):
         """Stop the current tracking session."""
         self._watch_stop.set()
+        self._watch_wake.set()
         watcher = self._watch_thread
         if watcher and watcher.is_alive():
             watcher.join(timeout=10.0)
@@ -327,6 +506,8 @@ class TrackerService:
         if camera_capture is None:
             logger.warning("update_bbox: camera not available")
             return False
+        state = self._state
+        _invalidate_face_measurement(state)
         frame = camera_capture.last_frame
         if frame is None:
             logger.warning("update_bbox: no frame available")
@@ -342,10 +523,16 @@ class TrackerService:
         except Exception as e:
             logger.warning("update_bbox: tracker init exception for %s: %s", bbox, e)
             return False
-        state = self._state
-        state.tracker = tracker
-        state.bbox = bbox
-        state.display_bbox = None
+        with state.measurement_lock:
+            if state is not self._state or not state.running.is_set():
+                return False
+            state.measurement_generation += 1
+            state.face_measurement = None
+            state.face_aim = None
+            state.face_visible = False
+            state.tracker = tracker
+            state.bbox = bbox
+            state.display_bbox = None
         self._track_init_area = float(bbox[2] * bbox[3])
         logger.info("update_bbox: tracker re-initialized to %s", bbox)
         return True
@@ -415,6 +602,17 @@ class TrackerService:
         recent_yolo_areas: list[float] = []
         last_reinit_t: float = 0.0
         box_smoother = BoxSmoother()
+        face_lock = None
+        if state.target_label == "face":
+            recent = getattr(self, "_recent_face", None)
+            if recent is not None and time.monotonic()-recent.seen > face_selection.REACQUIRE_SECONDS:
+                recent = None
+            face_lock = face_selection.FaceLock(recent)
+            self._recent_face = face_lock
+            self._face_stage = "confirming"
+        people = (face_selection.PersonCheck(self._detector)
+                  if face_lock is not None and face_selection.person_available(self._detector) else None)
+        face_scan_at = -math.inf
         last_capture_ts = 0.0
 
         # Alpha-beta centroid filter (smoothed, velocity-led, outlier-gated offset).
@@ -445,8 +643,12 @@ class TrackerService:
 
         def _do_retry() -> bool:
             """Try YOLO on a fresh frame, reinit tracker. Returns True to continue."""
-            nonlocal retry_count, miss_count, yolo_miss_count
+            nonlocal retry_count, miss_count, yolo_miss_count, face_lock
+            if face_lock is not None:
+                face_lock = face_selection.FaceLock(face_lock)
+                self._recent_face = face_lock
             nonlocal prev_dx, prev_dy, motion_state, last_yolo_t
+            _invalidate_face_measurement(state)
             retry_count += 1
             if retry_count > MAX_TRACKING_RETRIES:
                 logger.warning("[retry] exhausted %d retries, stopping", MAX_TRACKING_RETRIES)
@@ -485,14 +687,20 @@ class TrackerService:
                 except queue.Empty: break
             return True
 
-        def _fire_yolo(frame_snap: npt.NDArray[np.uint8], captured_at: float) -> None:
+        def _fire_yolo(frame_snap: npt.NDArray[np.uint8], captured_at: float, lock=None, hint=None, preference=None) -> None:
             t0_yolo = time.perf_counter()
             try:
-                result = self.detect_object(frame_snap, state.target_label, strict=False)
+                if lock is not None:
+                    def check_candidate(box):
+                        return lock.supports(box, captured_at, frame_snap, people)
+                    result = face_selection.detect(frame_snap, hint, preference, check_candidate)
+                else:
+                    result = self.detect_object(frame_snap, state.target_label, strict=False)
                 t_yolo_ms = (time.perf_counter() - t0_yolo) * 1000
                 logger.info("[yolo-bg] detect=%.0fms result=%s bbox=%s target='%s'",
                             t_yolo_ms, "found" if result is not None else "missed", result, state.target_label)
-                yolo_q.put_nowait(DetectionResult(result, frame_snap, captured_at))
+                detection = DetectionResult(result, frame_snap, captured_at)
+                yolo_q.put_nowait((lock, detection, hint) if lock is not None else detection)
             except queue.Full:
                 pass
             except Exception:
@@ -511,12 +719,16 @@ class TrackerService:
                     break
 
                 # Skip duplicate captures rather than feeding ViT the same image.
-                capture_ts = getattr(camera_capture, "last_frame_ts", 0.0)
+                frame, capture_ts, atomic_capture = _capture_for_tracking(camera_capture)
                 if capture_ts and capture_ts == last_capture_ts:
                     time.sleep(1.0 / loop_fps)
                     continue
-                frame = camera_capture.last_frame
+                # Keep the last good sample while inference runs; its capture
+                # time still expires. True loss clears it immediately below.
+                with state.measurement_lock:
+                    measurement_generation = state.measurement_generation
                 if frame is None:
+                    _invalidate_face_measurement(state)
                     time.sleep(1.0 / loop_fps)
                     continue
 
@@ -536,12 +748,14 @@ class TrackerService:
                     low_conf_window.append(1 if confidence < C.CONFIDENCE_THRESHOLD else 0)
                     state.low_confidence_frames = sum(low_conf_window)
                     if state.low_confidence_frames >= C.LOW_CONF_STOP_COUNT:
+                        _invalidate_face_measurement(state)
                         logger.warning("Tracker lost '%s' (conf=%.3f, %d/%d low in last %d frames) — stopping",
                                        state.target_label, confidence,
                                        state.low_confidence_frames, C.LOW_CONF_STOP_COUNT,
                                        len(low_conf_window))
                         break
                     if confidence < C.CONFIDENCE_THRESHOLD:
+                        _invalidate_face_measurement(state)
                         logger.info("[conf] low %.3f (%d/%d in window) target='%s'",
                                     confidence, state.low_confidence_frames,
                                     C.LOW_CONF_STOP_COUNT, state.target_label)
@@ -551,6 +765,7 @@ class TrackerService:
                         continue
 
                 if not ok:
+                    _invalidate_face_measurement(state)
                     miss_count += 1
                     logger.info("[search] tracker miss %d/%d target='%s'", miss_count, C.YOLO_MAX_MISS, state.target_label)
                     if miss_count == 1:
@@ -590,9 +805,79 @@ class TrackerService:
                     continue
 
                 miss_count = 0
-                state.bbox = tuple(int(v) for v in new_bbox)
-                state.display_bbox = box_smoother.update(state.bbox, time.monotonic())
-                bx, by, bw, bh = state.bbox
+                raw_bbox = tuple(int(v) for v in new_bbox)
+                if face_lock is not None:
+                    # Compare each detector result with the tracker on that same
+                    # capture, never with a newer frame of a moving face.
+                    now_face = time.monotonic()
+                    try:
+                        owner, detected, hint = yolo_q.get_nowait()
+                    except queue.Empty:
+                        owner = None
+                    if owner is face_lock:
+                        decision = face_lock.observe(detected.bbox, hint, detected.captured_at, now_face)
+                        if now_face-detected.captured_at > .5:
+                            self._face_stage = "late detection"
+                        elif detected.bbox is None:
+                            self._face_stage = "no validated face"
+                        else:
+                            self._face_stage = "confirming" if decision is None else decision
+                        if decision == "switch":
+                            # Validate the relocation against the current frame
+                            # before exposing the new box to the preview or MIT.
+                            correction = corrected_tracker(
+                                detected, frame, create_tracker, vit_init, vit_update, now_face)
+                            if correction and face_selection.matches(correction[1], detected.bbox):
+                                if measurement_generation != state.measurement_generation:
+                                    continue
+                                state.tracker, raw_bbox = correction
+                                face_lock.accept(raw_bbox, detected.captured_at)
+                                self._face_stage = "locked"
+                                self._track_init_area = float(raw_bbox[2]*raw_bbox[3])
+                                box_smoother.reset()
+                                ab_filter.reset()
+                                self._yaw_pid.reset()
+                                self._pitch_pid.reset()
+                                low_conf_window.clear()
+                                confidence = get_tracking_score(state.tracker)
+                                state.confidence = confidence
+                                last_yolo_confirm_t = time.perf_counter()
+                        elif decision == "keep":
+                            last_yolo_confirm_t = time.perf_counter()
+                    follows = face_lock.follows(raw_bbox, w_fr, h_fr, now_face)
+                    if not follows and _face_relock_due(
+                            time.perf_counter()-last_yolo_confirm_t,
+                            face_lock.pending is not None,yolo_running.is_set()):
+                        _invalidate_face_measurement(state)
+                        self._follower.hold()
+                        self._face_stage = "reacquiring"
+                        logger.info("Face lock expired; requesting a fresh acquisition")
+                        break
+                    # Burst only for a candidate switch or missing confirmation.
+                    interval = (.15 if not follows or face_lock.pending is not None
+                                or now_face-face_lock.confirmed > .85 else .55)
+                    if not yolo_running.is_set() and now_face-face_scan_at >= interval:
+                        face_scan_at = now_face
+                        yolo_running.set()
+                        threading.Thread(target=_fire_yolo,
+                            args=(frame.copy(), capture_ts or now_face, face_lock,
+                                  raw_bbox if follows else None, face_lock.preference(now_face)),
+                            daemon=True, name="face-check").start()
+                    if not follows:
+                        _invalidate_face_measurement(state)
+                        self._follower.hold()
+                        if time.perf_counter() - last_yolo_confirm_t > C.STOP_NO_YOLO_S:
+                            break
+                        time.sleep(max(0., 1.0/loop_fps-(time.perf_counter()-t0)))
+                        continue
+                    face_lock.anchor = raw_bbox
+                state.bbox = raw_bbox
+                controls = getattr(self, "_controls", None)
+                if controls is not None:
+                    box_smoother.configure(**controls.get().model_dump())
+                display = box_smoother.update(raw_bbox, time.monotonic()) or raw_bbox
+                state.display_bbox = display
+                bx, by, bw, bh = raw_bbox
 
                 frame_area = float(h_fr * w_fr)
                 bbox_ratio = (bw * bh) / frame_area
@@ -604,6 +889,7 @@ class TrackerService:
 
                 # Ghost-lock: bbox shrunk to a sliver (typically locked on frame edge).
                 if bbox_ratio < C.DETECT_MIN_AREA_RATIO:
+                    _invalidate_face_measurement(state)
                     logger.warning("[bbox] ghost-lock: %dx%d area=%.2f%% — stopping",
                                    bw, bh, bbox_ratio * 100)
                     break
@@ -612,7 +898,7 @@ class TrackerService:
                 # Skipping creates a dead spiral: tracker keeps bloating each iteration
                 # while YOLO misses, until bbox crosses the stop threshold. Letting the
                 # loop continue keeps the servo chasing while YOLO works in background.
-                if bbox_ratio > C.DETECT_MAX_AREA_RATIO:
+                if face_lock is None and bbox_ratio > C.DETECT_MAX_AREA_RATIO:
                     logger.warning("[bbox] large (%.1f%% > %.1f%%) — firing YOLO bg, keep tracking",
                                    bbox_ratio * 100, C.DETECT_MAX_AREA_RATIO * 100)
                     if not yolo_running.is_set() and state.target_label:
@@ -623,8 +909,11 @@ class TrackerService:
                         daemon=True, name="yolo-worker"
                         ).start()
 
-                cx_obj = bx + bw / 2.0
-                cy_obj = by + bh / 2.0
+                # Use the same eased center as the preview. Size/trust gates
+                # above and below continue to inspect the raw tracker box.
+                sx, sy, sw, sh = state.display_bbox or state.bbox
+                cx_obj = sx + sw / 2.0
+                cy_obj = sy + sh / 2.0
 
                 # Alpha-beta filter on the centroid: predict → gate → correct.
                 # dt is wall-clock between frames (variable on the Pi, so feed it
@@ -706,6 +995,24 @@ class TrackerService:
                     and cur_area_px > self._track_init_area * C.BLOAT_HOLD_MULT
                 )
                 bbox_untrusted = bbox_ratio >= C.BBOX_FREEZE_RATIO or bloated_vs_trust
+                # Publish the raw box and the *capture* time together, not
+                # the later inference time or the separate preview box.
+                sample = _trusted_face_measurement(
+                    state, raw_bbox, w_fr, h_fr, confidence,
+                    capture_ts if atomic_capture else 0.0,
+                    bbox_ratio, bbox_untrusted, yolo_age)
+                # Only the MIT aim stream can use a partially visible box.
+                # Keep detector trust and capture time identical to the raw stream.
+                aim = None
+                box = _aim_box(raw_bbox, display, w_fr, h_fr)
+                if box is not None:
+                    observation = _trusted_face_measurement(
+                        state, box, w_fr, h_fr, confidence,
+                        capture_ts if atomic_capture else 0.0,
+                        bbox_ratio, bbox_untrusted, yolo_age, edge=True)
+                    if observation is not None:
+                        aim = (observation, raw_bbox)
+                _publish_face_measurement(state, measurement_generation, sample, aim)
                 # Ghost-lock recovery: ViT sometimes reports ok=True with a bbox
                 # larger than the frame (lock dissolved into background). If that
                 # persists with no detector confirm, _do_retry instead of breaking
@@ -801,6 +1108,8 @@ class TrackerService:
                 # ViT to bbox-bloat after re-init, which "teleports" the centroid
                 # and lurches the servo (the main cause of jerky tracking).
                 try:
+                    if face_lock is not None:
+                        raise queue.Empty  # Face confirmations were processed before publication.
                     detection = yolo_q.get_nowait()
                     # Stale detections cannot confirm the current lock or move it.
                     if time.monotonic() - detection.captured_at > 2.0:
@@ -860,11 +1169,16 @@ class TrackerService:
                                         bloated, diverged, clearly_lost, cur_area, yolo_area, center_dist)
                             reinit_frame = camera_capture.last_frame
                             if reinit_frame is not None:
+                                _invalidate_face_measurement(state)
                                 correction = corrected_tracker(
                                     detection, reinit_frame, create_tracker, vit_init, vit_update,
                                     time.monotonic(),
                                 )
                                 if correction is not None:
+                                    with state.measurement_lock:
+                                        state.measurement_generation += 1
+                                        state.face_measurement = None
+                                        state.face_aim = None
                                     state.tracker, state.bbox = correction
                                     self._track_init_area = float(state.bbox[2] * state.bbox[3])
                                     ab_filter.reset()
@@ -887,14 +1201,14 @@ class TrackerService:
 
                 # Force immediate YOLO redetect when object drifts to frame edge —
                 # the tracker will lose lock before the normal interval fires.
-                if (abs(dx) > w_fr * 0.25 or abs(dy) > h_fr * 0.25) and not yolo_running.is_set():
+                if face_lock is None and (abs(dx) > w_fr * 0.25 or abs(dy) > h_fr * 0.25) and not yolo_running.is_set():
                     last_yolo_t = 0
                     logger.info("[edge] offset=(%.0f,%.0f) > 25%% frame → force YOLO target='%s'",
                                 dx, dy, state.target_label)
 
                 # Fire background YOLO scan every C.YOLO_REDETECT_S.
                 now = time.perf_counter()
-                if state.target_label and not yolo_running.is_set() and now - last_yolo_t >= C.YOLO_REDETECT_S:
+                if face_lock is None and state.target_label and not yolo_running.is_set() and now - last_yolo_t >= C.YOLO_REDETECT_S:
                     last_yolo_t = now
                     yolo_running.set()
                     snap = frame.copy()

@@ -509,6 +509,9 @@ def mic_toggle_action(source: str = "touch"):
 
 def sleep_action(source: str = "button"):
     """Announce sleep, then enter sleepy mode through the normal pipeline."""
+    if state.always_awake_enabled():
+        logger.info("%s sleep hold ignored -- always-awake preference", source)
+        return
     if state._sleeping:
         logger.info("%s sleep hold -- already sleeping", source)
         return

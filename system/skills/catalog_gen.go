@@ -34,32 +34,33 @@ var Catalog = []string{
 	"user-emotion-detection",
 	"voice",
 	"wellbeing",
+	"youtube-video",
 }
 
 // Capability maps a skill to the ROBOT.md capabilities it requires,
 // ANY-OF: the skill is kept when the device declares at least one. A skill
 // absent from this map has no hardware dependency and installs everywhere.
 var Capability = map[string][]string{
-	"audio":  {device.CapAudio},
+	"audio": {device.CapAudio},
 	"camera": {device.CapVision},
 	// Needs a mic and speaker to ask out loud; harmless on audio devices with no
 	// companion daemon.
 	"claude-buddy": {device.CapAudio},
 	"computer-use": {device.CapCompanion},
-	"display":      {device.CapDisplay},
-	"emotion":      {device.CapExpression},
+	"display": {device.CapDisplay},
+	"emotion": {device.CapExpression},
 	// Camera people-perception: the ML people-layer over the camera, not the raw
 	// vision sensor — a camera that only streams must not load it.
 	"face-enroll": {device.CapPresence},
 	// Camera people-perception: the ML people-layer over the camera, not the raw
 	// vision sensor.
-	"guard":          {device.CapPresence},
-	"led-control":    {device.CapLight},
-	"music":          {device.CapMedia},
-	"scene":          {device.CapLight},
-	"sensing":        {device.CapSensing},
-	"sensing-track":  {device.CapSensing},
-	"servo-control":  {device.CapMotion},
+	"guard": {device.CapPresence},
+	"led-control": {device.CapLight},
+	"music": {device.CapMedia},
+	"scene": {device.CapLight},
+	"sensing": {device.CapSensing},
+	"sensing-track": {device.CapSensing},
+	"servo-control": {device.CapMotion},
 	"servo-tracking": {device.CapMotion},
 	// Voice people-perception: a mic is all speaker-ID needs — no camera, no
 	// presence layer.
@@ -67,5 +68,6 @@ var Capability = map[string][]string{
 	// One skill, two triggers: facial emotion (camera, gated on presence) and
 	// speech emotion (mic, gated on audio). Loads when the device has either.
 	"user-emotion-detection": {device.CapAudio, device.CapPresence},
-	"voice":                  {device.CapAudio},
+	"voice": {device.CapAudio},
+	"youtube-video": {device.CapDisplay},
 }

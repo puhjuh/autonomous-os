@@ -329,6 +329,8 @@ class MicButtonHandler:
         # boot-time sync where the sidecar already agrees with the switch
         # still needs to advertise "HW-locked" to the web.
         state._hw_mic_switch_muted = muted
+        if muted:
+            state.invalidate_local_wake()
 
         if state._mic_muted == muted:
             return

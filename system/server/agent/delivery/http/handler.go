@@ -8,6 +8,7 @@ import (
 
 	"go.autonomous.ai/os/system/domain"
 	"go.autonomous.ai/os/system/lib/flow"
+	"go.autonomous.ai/os/system/lib/hal"
 	"go.autonomous.ai/os/system/monitor"
 	"go.autonomous.ai/os/system/server/config"
 	"go.autonomous.ai/os/system/skillcontext/mood"
@@ -275,6 +276,9 @@ func ProvideAgentHandler(gw domain.AgentGateway, bus *monitor.Bus, sled *statusl
 // IsSleeping returns true when the last emotion expressed by the agent was "sleepy".
 // Used by SensingHandler to suppress passive sensing events during sleep mode.
 func (h *AgentHandler) IsSleeping() bool {
+	if hal.AlwaysAwake() {
+		return false
+	}
 	h.lastEmotionMu.Lock()
 	defer h.lastEmotionMu.Unlock()
 	return h.lastEmotion == "sleepy"

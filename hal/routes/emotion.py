@@ -80,6 +80,9 @@ def list_emotion_presets():
 def express_emotion(req: EmotionRequest):
     """Express an emotion by coordinating servo animation + LED color simultaneously."""
     emotion = (req.emotion or "").strip().lower()
+    if emotion == EMO_SLEEPY and state.always_awake_enabled():
+        state.logger.info("Sleep request ignored -- always-awake preference")
+        return {"status": "ignored", "emotion": emotion, "servo": None, "led": None}
     preset = EMOTION_PRESETS.get(emotion)
     if not preset:
         # Callers are AI agents that sometimes invent emotion names — a 400
@@ -118,6 +121,8 @@ def express_emotion(req: EmotionRequest):
 
     was_sleeping = state._sleeping
     state._sleeping = req.emotion == EMO_SLEEPY
+    if state._sleeping:
+        state.invalidate_local_wake()
     if state._sleeping != was_sleeping:
         # Survive a HAL restart (OTA, deploy, crash): without this the device
         # wakes up on its own the next time the service restarts.

@@ -137,7 +137,7 @@ LIGHT_CHANGE_THRESHOLD = int(os.environ.get("HAL_LIGHT_CHANGE_THRESHOLD", "100")
 USERS_DIR: str = os.environ.get("HAL_USERS_DIR", "/root/local/users")
 STRANGERS_DIR: str = os.environ.get("HAL_STRANGERS_DIR", "/root/local/strangers")
 YUNET_CONFIDENCE_THRESHOLD = float(
-    os.environ.get("HAL_YUNET_CONFIDENCE_THRESHOLD", "0.35")
+    os.environ.get("HAL_YUNET_CONFIDENCE_THRESHOLD", "0.4")
 )
 FACE_COOLDOWN_S = float(os.environ.get("HAL_FACE_COOLDOWN_S", "10.0"))
 FACE_OWNER_FORGET_S = float(os.environ.get("HAL_FACE_OWNER_FORGET_S", "3600.0"))

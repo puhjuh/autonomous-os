@@ -29,7 +29,8 @@ User: "Lamp, follow the cup"
          |
     4. Two decoupled threads:
          |   a. Vision loop @ FAST_LOOP_FPS (15):
-         |        ViT update → alpha-beta centroid filter → soft dead zone
+         |        ViT update → bbox easing + jump confirmation
+         |        → alpha-beta centroid filter → soft dead zone
          |        → PID + velocity feedforward → publish an absolute servo goal
          |        (background YOLO re-detect every 1.5s corrects drift)
          |   b. Servo worker: SmoothDamp glide toward the latest goal
@@ -56,7 +57,7 @@ Camera chạy **1280×720**. Mọi thành phần vision nặng — ViT tracker v
 
 - COCO không có class hand/face, nên `hand`/`face` cố ý rơi xuống YuNet/YOLOWorld thay vì map tới `person` (vốn khóa vào toàn thân).
 - Khi local-YOLO miss, code fallback về remote YOLOWorld, **throttle** tối đa một lần mỗi `REMOTE_FALLBACK_MIN_INTERVAL` (2.0 s) để một target thật sự không thể thấy không gọi remote mỗi lần redetect.
-- Bộ lọc chất lượng detection: confidence ≥ `DETECT_MIN_CONFIDENCE` (0.15), diện tích nằm giữa `DETECT_MIN_AREA_RATIO` (0.3%) và `DETECT_MAX_AREA_RATIO` (80%) của frame.
+- Bộ lọc chất lượng detection: đồ vật thông thường cần confidence ≥ `DETECT_MIN_CONFIDENCE` (0.15); khuôn mặt cần tối thiểu `HAL_YUNET_CONFIDENCE_THRESHOLD` (mặc định 0.4), áp dụng cả YuNet cục bộ lẫn fallback từ xa cho `face`, `human face`, `khuôn mặt`, `mặt`. Diện tích nằm giữa `DETECT_MIN_AREA_RATIO` (0.3%) và `DETECT_MAX_AREA_RATIO` (80%) của frame.
 - **Chống nhầm vật giống nhau (đường local)** — YOLO local detect **mở** (không filter `classes=`) để các class cạnh tranh còn hiện diện, sau đó: (a) cụm dễ nhầm cell phone / mouse / remote cần conf ≥ 0.35 (`_CONFUSABLE_CONF_FLOOR`) thay vì 0.15 chung; (b) **cross-class disambiguation** — nếu một box class khác đè lên candidate (IoU ≥ 0.5) với confidence *cao hơn*, candidate bị từ chối ("đó chắc là con chuột, không phải cái điện thoại anh hỏi") và code rơi xuống remote fallback. Floor 0.35 chỉ áp cho detect lúc *bắt đầu* session (`strict=True`); redetect giữa session dùng floor chung 0.15 (phone đang phẩy nhanh thường chỉ reconfirm ở conf 0.2–0.3, và các gate reinit đã bảo vệ lock) — cross-class check giữ nguyên cả hai chế độ.
 
 Weights được check vào repo (`hal/drivers/tracking/models/`) nên deploy chỉ một lần rsync và Pi không bao giờ cần internet lúc boot để bắt đầu tracking.
@@ -87,7 +88,7 @@ Pitch được dồn vào elbow (`PITCH_WEIGHT_ELBOW = 0.90`). Thực nghiệm c
 
 ### Control law (vision loop → servo goal)
 
-Mỗi frame vòng lặp biến bbox của tracker thành một servo goal tuyệt đối:
+Mỗi frame vòng lặp biến bbox đã qua xác nhận cú nhảy và nội suy thành một servo goal tuyệt đối (xem [Độ ổn định khung khuôn mặt trên Pi](#độ-ổn-định-khung-khuôn-mặt-trên-pi)). Các cổng kích thước khung, độ tin cậy và an toàn vẫn kiểm tra phép đo thô:
 
 1. **Alpha-beta filter trên centroid** (`AlphaBetaFilter2D`) — một Kalman steady-state vận tốc-hằng. Làm mượt jitter, coast qua các frame bị rớt/rác bằng prediction, gate các cú teleport outlier (`AB_GATE_PX`), và phơi ra ước lượng vận tốc. Một velocity lead (`AB_LEAD_S = 0.20 s`) nhắm trước mặt target — "lead room" kiểu điện ảnh.
 2. **Dead zone 3 tầng** (`soft_deadband`) — liên tục tại cả hai ranh giới: zero thật bên trong ±`DEAD_ZONE_INNER_PCT` (2%, PID xả và, khi không có lệnh bám theo vận tốc, follower được retarget về pose *hiện tại* để không thể tiếp tục chạy theo goal cũ); **dải creep** tới rìa ngoài (độ dốc `DEAD_ZONE_CREEP_GAIN` = 0.12) để camera lững thững trôi về tâm thay vì đứng khựng — dừng cứng ở đây tạo cảm giác "camera an ninh" đi–dừng–đi; ngoài rìa ngoài là error đầy đủ.
@@ -167,7 +168,7 @@ pitch_correction = clamp(PID(soft_deadband(dy)) + VFF·vy·deg_per_px·dt,  ±5�
 | `MAX_TRACK_DURATION_S` | `HAL_TRACKING_MAX_DURATION_S` (10) | Timeout tự động dừng (mặc định 10 giây; cấu hình theo từng thiết bị) |
 | `_LOCAL_IMGSZ` | 320 | Kích thước inference local YOLO (640 → 1.3–2.9 s, quá chậm) |
 
-Mọi knob nằm trong `hal/drivers/tracking/constants.py`. (Đường proportional chết `GIMBAL_*` / `EMA_ALPHA` đã bị xoá khi tách package.)
+Các hằng số trên nằm trong `hal/drivers/tracking/constants.py`; điều khiển nội suy khung và xác nhận cú nhảy có API riêng ở dưới. (Đường proportional chết `GIMBAL_*` / `EMA_ALPHA` đã bị xoá khi tách package.)
 
 Đặt `HAL_TRACKING_MAX_DURATION_S` trong `/opt/hal/.env` của Lamp để chọn giới hạn thời gian thực cho một session; mặc định Lamp đã cài là `10`. Khởi động lại service `hal` sau khi đổi.
 
@@ -260,6 +261,14 @@ Re-init thủ công tracker với một bbox mới mà không dừng session (ba
 {"bbox": [250, 160, 75, 95], "target": "cup"}
 ```
 
+### GET /servo/track/controls — Đọc thiết lập làm mượt
+
+Trả `supported`, `settings`, `defaults` và `face_detection_confidence` (mặc định 0.4). Web dùng proxy `GET /api/hardware/servo/track/controls`.
+
+### POST /servo/track/controls — Chỉnh làm mượt đang chạy
+
+Nhận patch các trường `easing` (`off`, `exponential`, `smooth_damp`), `smoothing_time_s` (0–2 giây) và `jump_debounce_s` (0–0.5 giây). `{ "reset": true }` khôi phục mặc định. Web dùng `POST /api/hardware/servo/track/controls`; thay đổi áp dụng từ khung hình kế tiếp, không khởi động lại camera. Thiết lập được lưu: ưu tiên `HAL_TRACKING_CONTROLS_PATH`, rồi `HAL_STATE_DIR/tracking-controls.json`, cuối cùng `${XDG_STATE_HOME:-~/.local/state}/lamp/tracking-controls.json`.
+
 ## Luồng End-to-End
 
 ### Happy path
@@ -290,15 +299,19 @@ Re-init thủ công tracker với một bbox mới mà không dừng session (ba
 ## Overlay Camera Stream
 
 Khi tracking đang chạy, MJPEG stream (`/camera/stream`) vẽ:
-- Bounding box màu xanh quanh vật thể được track
+
+- Bounding box màu xanh đã làm mượt quanh vật thể được track
 - Label target phía trên box
+- Chấm ở tâm mục tiêu đã làm mượt và dấu chữ thập ở tâm khung hình
 
 ## Web UI
 
 Camera section hiển thị:
+
 - **Vision Tracking card** — target input, bbox input, các nút Start/Stop/Status
+- **Tracking Smoothing card** — Easing type, Smoothing time, Jump confirmation, nút Apply (chỉ gửi các trường đã đổi) và đặt lại; áp dụng không khởi động lại camera
 - **Stream badge** — "LIVE" hoặc "TRACKING: {target}"
-- **Confidence** — hiện trong panel thông tin tracking
+- **Confidence** — chất lượng bám ViT trong panel tracking, không phải confidence phát hiện mặt; có thể thấp hơn 0.4 dù mặt được phát hiện trên ngưỡng 0.4
 - **Polling** — status refresh mỗi 3 giây
 
 ## Dependencies
@@ -948,8 +961,30 @@ Chọn `face` (hoặc bí danh khuôn mặt) sẽ bật tìm kiếm liên tục 
 
 ### Độ ổn định khung khuôn mặt trên Pi
 
-Trạng thái theo dõi và lớp phủ camera làm mượt tâm cùng kích thước khung với hằng số thời gian 120 ms. Giữ khung khi một phép đo nhảy vị trí/kích thước; hai phép đo ngoại lệ nhất quán cho phép chuyển vị trí. Các cơ chế an toàn động cơ vẫn dùng khung thô. Mỗi dấu thời gian ảnh chỉ được xử lý một lần nếu camera cung cấp dấu thời gian. Kết quả phát hiện nền giữ ảnh nguồn, khởi tạo ViT trên ảnh đó rồi cập nhật sang ảnh mới nhất; kết quả lỗi hoặc cũ hơn hai giây không thay thế bộ theo dõi.
+Monitor → Camera → **Tracking Smoothing** chỉnh tâm cùng kích thước khung. Nội dung sửa giữ ở trang cho tới khi bấm **Apply**; các trường đã đổi được lưu qua API controls ở trên và áp dụng từ khung hình kế tiếp mà không khởi động lại camera. `{ "reset": true }` khôi phục mặc định:
+
+| Nhãn UI | Trường API | Phạm vi / mặc định |
+|---|---|---|
+| Easing type | `easing` | Off → `off`, Ease out → `exponential`, Smooth damp → `smooth_damp`; mặc định Ease out |
+| Smoothing time | `smoothing_time_s` | 0–2 giây, bước 0.05; mặc định 0.3 |
+| Jump confirmation | `jump_debounce_s` | 0–0.5 giây, bước 0.025; mặc định 0.1 |
+
+Smoothing time xấp xỉ thời gian để đạt 95% vị trí/kích thước mới; thời gian dài hơn mượt hơn nhưng đáp ứng chậm hơn. Off hoặc thời gian 0 bỏ nội suy, nhưng vẫn giữ xác nhận cú nhảy trừ khi Jump confirmation cũng là 0. Phép đo nhảy xa về vị trí/kích thước phải nhất quán suốt thời gian xác nhận mới được chấp nhận; sau đó bộ lọc nội suy tới mục tiêu mới thay vì nhảy ngay. Phép đo đầu tiên, bắt lại mục tiêu và khoảng trống ảnh quá lâu đặt lại trạng thái bộ lọc.
+
+Trạng thái tracker, khung phủ và chấm tâm dùng khung đã làm mượt; centroid đó tiếp tục qua các bộ lọc alpha-beta, PID và servo hiện có. Các cổng kích thước khung thô, độ tin cậy và an toàn động cơ vẫn giữ nguyên, nên nội suy không che phép đo nguy hiểm. `conf` là chất lượng bám ViT, độc lập với ngưỡng confidence phát hiện khuôn mặt 0.4. Mỗi dấu thời gian ảnh chỉ được xử lý một lần nếu camera cung cấp dấu thời gian. Kết quả phát hiện nền giữ ảnh nguồn, khởi tạo ViT trên ảnh đó rồi cập nhật sang ảnh mới nhất; kết quả lỗi hoặc cũ hơn hai giây không thay thế bộ theo dõi.
 
 Các điều khiển phơi sáng/lấy nét và số liệu tốc độ camera nằm trong Monitor → Camera. So sánh FPS đo được và tuổi ảnh khi chọn tốc độ; FPS yêu cầu không phải tốc độ thực tế.
 
 Bộ theo dõi đăng ký sử dụng camera ở tốc độ hoạt động trong toàn bộ phiên và hủy đăng ký khi kết thúc, kể cả khi lỗi. Đóng luồng xem trước trên trình duyệt không còn làm camera của phiên theo dõi giảm xuống tốc độ nghỉ 5 fps.
+
+## Đưa khuôn mặt ổn định đầu tiên vào giữa khung hình
+
+Bộ phát hiện thêm thời điểm và các khung khuôn mặt vào trường scene. Động cơ theo dõi khuôn mặt đầu tiên dựa trên vị trí và kích thước, tạm dừng khi không chắc chắn. Màn hình dùng visible_faces và frame_stamp để chớp mắt khi có người thứ hai. Không lưu ảnh hay hồ sơ nhận dạng.
+
+## Vị trí camera USB
+
+Trong Face Tracking, dừng theo dõi rồi đặt Camera position thành Top (0°) hoặc Bottom (180°).
+Pi lưu lựa chọn ở `~/.local/state/lamp/usb-camera-rotation`.
+Trình điều khiển camera host xoay từng khung hình trước khi thu phóng, nhận diện,
+phát trực tiếp và gọi hàm xử lý. GET `/camera/mount` trả về góc xoay đã áp dụng
+và thời điểm của khung hình gần nhất theo đồng hồ đơn điệu. Thay đổi này không bật động cơ.

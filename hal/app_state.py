@@ -7,6 +7,7 @@ from server; server imports routes).
 """
 
 import csv
+from functools import wraps
 import logging
 import os
 import threading
@@ -46,6 +47,18 @@ from hal.drivers.rgb.effects import run_effect as _run_effect
 
 logger = logging.getLogger("hal.server")
 
+# Serialize decisions that claim or mute the speaker.  The player itself runs
+# asynchronously; the lock only covers starting/stopping or queueing work.
+audio_operation_lock = threading.RLock()
+
+
+def serialized_audio_operation(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        with audio_operation_lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
 # --- Service references (set during lifespan) ---
 
 animation_service = None
@@ -53,6 +66,17 @@ rgb_service = None
 camera_capture = None
 sensing_service = None
 voice_service = None
+
+
+def invalidate_local_wake(revoke_focus=True):
+    """Synchronously invalidate local wake across privacy/playback changes."""
+    invalidate = getattr(voice_service, 'invalidate_local_wake', None)
+    if callable(invalidate):
+        try:
+            invalidate(revoke_focus=revoke_focus)
+        except Exception:
+            logger.warning('Local wake invalidation failed')
+
 display_service = None
 tts_service = None
 music_service = None
@@ -508,6 +532,12 @@ _CAMERA_STATE_PATH = _state_path("hal-camera-state.json")
 # the strip back on and the mic listening, in the middle of the night.
 _SLEEP_STATE_PATH = _state_path("hal-sleep-state.json")
 
+# Lamp preference, intentionally persistent across both service and device restarts.
+_ALWAYS_AWAKE_MARKER = os.path.expanduser("~/.local/state/lamp/always-awake")
+
+def always_awake_enabled() -> bool:
+    return os.path.isfile(_ALWAYS_AWAKE_MARKER)
+
 
 def _save_boot_sidecar(path: str, payload: dict):
     import json
@@ -588,6 +618,7 @@ def start_voice_service(reason: str) -> bool:
     return True
 
 
+@serialized_audio_operation
 def _finalize_sleepy_peripherals(mute_mic: bool, mute_speaker: bool):
     """Enter silent sleep immediately without changing manual user mutes.
 
@@ -607,6 +638,7 @@ def _finalize_sleepy_peripherals(mute_mic: bool, mute_speaker: bool):
 
     if mute_mic and not _mic_muted:
         _mic_muted = True
+        invalidate_local_wake()
         _sleepy_auto_muted_mic = True
         if voice_service and voice_service.available:
             threading.Thread(target=voice_service.stop, daemon=True, name="sleepy-mic-stop").start()
@@ -618,6 +650,11 @@ def _finalize_sleepy_peripherals(mute_mic: bool, mute_speaker: bool):
             tts_service.stop()
         if music_service and music_service.playing:
             music_service.stop()
+        try:
+            from hal.routes.music import _stop_video_if_active
+            _stop_video_if_active()
+        except Exception as exc:
+            logger.warning("Failed to stop video during sleep: %s", exc)
 
     _persist_sleep_state()
     logger.info("Sleepy finalized: LED off, mic muted, speaker muted")
@@ -665,7 +702,7 @@ def _load_peripheral_sidecars():
     if d := _load_boot_sidecar(_CAMERA_STATE_PATH):
         _camera_disabled = bool(d.get("disabled"))
         _camera_manual_override = bool(d.get("manual_override"))
-    if d := _load_boot_sidecar(_SLEEP_STATE_PATH):
+    if not always_awake_enabled() and (d := _load_boot_sidecar(_SLEEP_STATE_PATH)):
         # Restoring the flag re-arms every gate that reads it (sensing, LED,
         # servo, music). The mutes come back with it, still marked sleep-owned
         # so the next wake hands the mic and speaker back to whatever the USER
@@ -1218,6 +1255,7 @@ def _schedule_led_restore(delay_s: float):
 
 def _on_tts_speak_start():
     """Called by TTSService when TTS playback begins."""
+    invalidate_local_wake()
     global _tts_speaking, _effect_thread, _effect_name, _effect_base_color
     global _restore_timer
     if not rgb_service:
@@ -1311,6 +1349,7 @@ def _on_tts_speak_end():
 
 def _on_music_play_start():
     """Called when MusicService starts streaming (ffmpeg has begun output)."""
+    invalidate_local_wake()
     global _music_playing, _effect_thread, _effect_name, _effect_base_color
     global _restore_timer
     if not rgb_service:
@@ -1560,11 +1599,16 @@ def _read_agent_name() -> str:
 
 def _build_wake_words(name: str) -> list[str]:
     """Generate wake word variants from agent name."""
-    n = name.lower()
-    return [
+    n = name.strip().lower()
+    words = [
         f"{prefix} {n}"
         for prefix in ("hello", "hey", "hi", "alo", "okay", "ok", "wake up")
     ]
+    # PJ addresses this Lamp by name without a prefix. Other names keep the
+    # normal prefixed wake-word behavior.
+    if n == "lampy":
+        words.extend((n, "load up celery man", "load up celery ma'am"))
+    return words
 
 
 def _stt_boost_terms() -> list[str]:

@@ -166,7 +166,13 @@ Monitor → Camera → **Camera Settings** có tùy chọn xoay và lật theo c
 
 Ví dụ patch: `{"rotation": 90, "hflip": false, "vflip": false}`. Vòng giải mã rpicam xoay trước rồi lật theo các trục sau xoay, trước zoom số và `last_response` chung. Theo dõi, perception, ảnh chụp và xem trước đều dùng pixel đã chỉnh. Góc 90°/270° hoán đổi chiều rộng và chiều cao được trả về. Hướng màn hình LCD là thiết lập riêng.
 
-Hướng camera được lưu cùng các thiết lập khác trong `rpicam-controls.json`: ưu tiên `HAL_RPICAM_CONTROLS_PATH`, rồi `HAL_STATE_DIR/rpicam-controls.json` nếu được cấu hình, cuối cùng `${XDG_STATE_HOME:-~/.local/state}/lamp/rpicam-controls.json`. **Reset to Auto** (`{"reset": true}`) khôi phục phơi sáng, lấy nét và các mặc định tự động khác gồm 30 fps, đồng thời giữ `rotation`, `hflip` và `vflip` đã lưu; patch chỉ định rõ các trường này vẫn có thể thay đổi chúng trong cùng yêu cầu. Áp dụng thiết lập xóa khung hình trong bộ nhớ đệm và yêu cầu khởi động lại thu hình, nhưng không bật camera đang tắt.
+Hướng camera được lưu cùng các thiết lập khác trong `rpicam-controls.json`: ưu tiên `HAL_RPICAM_CONTROLS_PATH`, rồi `HAL_STATE_DIR/rpicam-controls.json` nếu được cấu hình, cuối cùng `${XDG_STATE_HOME:-~/.local/state}/lamp/rpicam-controls.json`. **Reset to Auto** (`{"reset": true}`) khôi phục phơi sáng, lấy nét và các mặc định tự động khác gồm 30 fps và `autofocus_interval_s: 0`, đồng thời giữ `rotation`, `hflip` và `vflip` đã lưu; patch chỉ định rõ các trường này vẫn có thể thay đổi chúng trong cùng yêu cầu. Áp dụng thiết lập xóa khung hình trong bộ nhớ đệm và yêu cầu khởi động lại thu hình, nhưng không bật camera đang tắt.
+
+## Khoảng nghỉ lấy nét tự động (Pi CSI)
+
+Monitor → Camera → **Camera Settings** có slider **Autofocus pause**. Control `autofocus_interval_s` là số nguyên 0–30 giây, mặc định 0, lưu bằng **Apply** qua API controls ở trên và giữ lại sau khởi động lại. Giá trị 0 dùng lấy nét liên tục thông thường. Khi lớn hơn 0 và `autofocus_mode` là `continuous`, camera quét lấy nét một lần ngay khi bắt đầu thu hình, rồi giữ vị trí ống kính. Khoảng nghỉ được tính **sau khi** lượt quét thành công hoặc thất bại kết thúc; hết khoảng nghỉ mới bắt đầu lượt tiếp theo, không chồng lấn. Quét lại không khởi động lại video. Nếu phiên thu hình khởi động lại, kể cả do consumer đổi fps yêu cầu, lượt quét ban đầu có thể chạy lại.
+
+Khoảng nghỉ dương dùng helper Picamera2 chạy bằng Python hệ thống; không tự cài thư viện. Helper giữ đường xử lý khung hình giải mã chung, hướng lắp và zoom để stream, snapshot, tracking và perception dùng cùng pixel. API trả capability `autofocus_throttle_supported`; khi thiếu hỗ trợ, slider bị vô hiệu hóa và yêu cầu khoảng nghỉ dương bị từ chối trước khi lưu. Slider cũng bị vô hiệu hóa ngoài chế độ `continuous`; manual và auto-on-start giữ hành vi cũ. **Reset to Auto** đưa khoảng nghỉ về 0 và giữ hướng lắp. Tác động tới việc bounding box nhảy còn cần so sánh trực tiếp.
 
 ## Digital Zoom
 
@@ -272,3 +278,17 @@ Cả hai watchdog ISP (freeze và loạn màu) dùng chung một thang leo qua `
 - **Snapshot request khi camera off**: Trả 503 "Camera disabled". Agent xử lý gracefully.
 - **Nhiều trigger liên tiếp**: Debounce camera start/stop. `camera_capture.start()` đã handle "already started".
 - **Sound spike false positive loop**: Sau auto-on, nếu không detect face trong 30s → auto-off lại.
+
+
+### Khởi động camera USB ở đầu đèn — 2026-10-26
+
+PJ xác nhận camera Arducam STARVIS 2, ASIN B0H3JS97RS. Pi nhận Sonix/Microdia 0c45:6360, SN0001, qua hub Terminus 1a40:0101 ở 480 Mbps. Cấu hình riêng `~/.config/lamp/hal.env` dùng `HAL_SIM_CAMERA_DRIVER=host`, độ phân giải 1280×720 và `HAL_CAMERA_DEVICE=/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0`.
+
+`lamp-boot.sh` chờ thiết bị tối đa 30 giây, xuất tên tệp thành `HAL_CAMERA_NAME`; nếu thiếu thì thoát để systemd thử lại sau 5 giây. `lamp-stack.target` đã bật cùng user lingering. Giữ nguyên cách khởi động CSI, cấu hình không có đường dẫn thiết bị và trạng thái tắt camera thủ công. Trên Linux, host capture đặt MJPEG sau kích thước rồi yêu cầu 30 fps (hoặc FPS được chỉ định), kể cả khi mở lại. Trước đó YUYV chỉ đạt chế độ 10 fps ở 720p; macOS không đổi. Đã kiểm tra khởi động lại dịch vụ và hình trực tiếp; chưa kiểm tra tắt/bật nguồn toàn bộ Pi. Điều khiển động cơ vật lý vẫn tắt.
+
+
+### Thử nghiệm A/B camera USB của Lamp
+
+Trên backend camera host Linux của Pi, hệ thống phát hiện camera USB qua liên kết V4L2 của nút thu hình (ưu tiên by-id, dự phòng by-path), bỏ qua nút metadata và codec nền tảng. Chế độ Auto chọn camera USB khả dụng được kết nối gần nhất; lựa chọn thủ công được giữ đến khi camera bị ngắt. Camera lỗi mở/đọc được bỏ qua tạm thời rồi thử lại. Khi ngắt kết nối, driver xóa khung hình cũ và đợi camera khả dụng mà không khởi động lại HAL hay chuyển sang hình ảo. Hướng và zoom được chia sẻ giữa các giao diện. Ống kính khác có thể cần hiệu chỉnh khoảng cách mới; hãy tắt theo dõi bằng động cơ vật lý trước khi đổi camera.
+
+`GET /camera/devices` trả về `supported`, `devices` (id, label, node), `selected` (null cho Auto) và `active` (null đến khi có khung hình mới). `POST /camera/devices` nhận {"id": null} hoặc ID camera đang kết nối. Camera monitor của OS và bảng điều khiển Motor dùng chung lựa chọn HAL. Lựa chọn có hiệu lực trong tiến trình HAL hiện tại; khi khởi động mặc định là Auto.

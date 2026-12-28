@@ -779,3 +779,7 @@ When a user or the agent explicitly sets an LED color/scene, breathing must not 
 ### Not to be confused with dead-air fillers
 
 The mumble loop speaks when the device is **idle**. A different mechanism — dead-air fillers (`system/lib/i18n/fillers.go`, driven by `server/sensing/delivery/http/deadair_filler.go`) — speaks short cues like "Still thinking" **mid-turn** while the agent is busy processing, with tool-aware overrides (e.g. "Let me look that up" during `web_search`). Different trigger, different phrase pools.
+
+## Local guitar tuner
+
+When the Pi tuner is listening, an authorized completed “Lampy tuner” or “Lampy stop tuning” request starts or stops the local tuner. The command bypasses the conversation agent and video retains priority. The voice service writes only the action and time to the user runtime directory. Unrelated requests follow the usual voice path.

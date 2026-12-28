@@ -197,6 +197,7 @@ class LocalVideoCaptureDevice(VideoCaptureDeviceBase):
         self._last_frame_monotonic: float = 0.0
 
         self._thread: threading.Thread | None = None
+        self.active_video_device = None
         self._lock: threading.Lock = threading.Lock()
         self._stopped: threading.Event = threading.Event()
 
@@ -232,6 +233,14 @@ class LocalVideoCaptureDevice(VideoCaptureDeviceBase):
                 return self._last_response.frame.copy()
             else:
                 return None
+
+    @property
+    def last_frame_snapshot(self):
+        """Return a frame and its monotonic arrival time from the same capture."""
+        with self._lock:
+            if self._last_response and self._last_response.frame is not None:
+                return self._last_response.frame.copy(), self._last_frame_monotonic
+            return None, 0.0
 
     @property
     def last_frame_ts(self) -> float:
@@ -629,6 +638,7 @@ class LocalVideoCaptureDevice(VideoCaptureDeviceBase):
                 self._logger.info("Camera fallback: trying %s", fb)
                 video_capture = self._try_open(fb)
                 if video_capture.isOpened():
+                    device_id = fb
                     self._logger.info("Camera fallback success: %s", fb)
                     break
 
@@ -636,6 +646,8 @@ class LocalVideoCaptureDevice(VideoCaptureDeviceBase):
             raise ValueError(
                 f"Failed to open video capture device: {self.device_info.device_id}"
             )
+
+        self.active_video_device = self._video_dev_node(device_id)
 
         # Force MJPEG format — some USB webcams (e.g. Generalplus) fail read()
         # with the default YUYV format on Pi 5 but work fine with MJPEG.

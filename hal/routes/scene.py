@@ -73,12 +73,29 @@ def list_scenes():
 
 
 @router.post("/scene", response_model=SceneResponse)
+@state.serialized_audio_operation
 def activate_scene(req: SceneRequest):
     """Activate a lighting scene preset."""
     preset = SCENE_PRESETS.get(req.scene)
     if not preset:
         available = list(SCENE_PRESETS.keys())
         raise HTTPException(400, f"Unknown scene '{req.scene}'. Available: {available}")
+
+    keep_awake = state.always_awake_enabled()
+    if keep_awake:
+        # This route has no caller provenance. Refuse a conflicting scene before
+        # changing lighting, motion, or device state; direct privacy controls work.
+        conflicts = []
+        for label, wanted, disabled in (
+            ("camera", preset.get("camera"), state._camera_disabled),
+            ("microphone", preset.get("mic"), state._mic_muted),
+            ("speaker", preset.get("speaker"), state._speaker_muted),
+        ):
+            if wanted in ("on", "off") and (wanted == "off") != bool(disabled):
+                conflicts.append(label)
+        if conflicts:
+            raise HTTPException(409, "This scene would change " + ", ".join(conflicts) +
+                                ". Always-awake keeps device controls separate; use their manual controls first.")
 
     if not state.rgb_service:
         raise HTTPException(503, "LED not available")
@@ -100,7 +117,8 @@ def activate_scene(req: SceneRequest):
 
     aim_dir = preset.get("aim")
     servo_mode = preset.get("servo")
-    if aim_dir and state.animation_service:
+    if (aim_dir and state.animation_service and not
+            (state.always_awake_enabled() and getattr(state.animation_service, "_hold_explicit", False))):
         from hal.routes.servo import aim_servo
 
         # Release hold before aiming so the move isn't blocked
@@ -115,52 +133,62 @@ def activate_scene(req: SceneRequest):
                 state.logger.info("Scene %s: servo hold (after aim)", req.scene)
 
         threading.Thread(target=_aim_then_hold, daemon=True, name=f"scene-aim-{aim_dir}").start()
-    elif servo_mode == "hold" and state.animation_service:
+    elif servo_mode == "hold" and state.animation_service and not (state.always_awake_enabled() and getattr(state.animation_service, "_hold_explicit", False)):
         state.animation_service._hold_mode = True
         state.logger.info("Scene %s: servo hold", req.scene)
-    elif servo_mode != "hold" and state.animation_service and state.animation_service._hold_mode:
+    elif (servo_mode != "hold" and state.animation_service and state.animation_service._hold_mode
+          and not (state.always_awake_enabled() and getattr(state.animation_service, "_hold_explicit", False))):
         state.animation_service._hold_mode = False
         state.animation_service._hold_explicit = False
         state.logger.info("Scene %s: servo released", req.scene)
 
-    cam = preset.get("camera")
-    if cam == LST_OFF:
-        state._auto_camera_off(f"scene:{req.scene}")
-    elif cam == "on":
-        state._auto_camera_on(f"scene:{req.scene}")
+    if not keep_awake:
+        cam = preset.get("camera")
+        if cam == LST_OFF:
+            state._auto_camera_off(f"scene:{req.scene}")
+        elif cam == "on":
+            state._auto_camera_on(f"scene:{req.scene}")
 
-    # Mic control
-    mic = preset.get("mic")
-    if mic == "off" and not state._mic_muted:
-        state._mic_muted = True
-        if state.voice_service and state.voice_service.available:
-            state.voice_service.stop()
-        state._persist_mic_state()
-        state.logger.info("Scene %s: mic muted", req.scene)
-    elif mic == "on" and state._mic_muted:
-        state._mic_muted = False
-        state._mic_manual_override = False
-        state.start_voice_service("scene:mic-on")
-        # Mic is live again — drop a lingering privacy indicator flag (the
-        # scene paint already owns the strip look).
-        state._clear_mic_muted_led()
-        state._persist_mic_state()
-        state.logger.info("Scene %s: mic unmuted", req.scene)
+        # Mic control
+        mic = preset.get("mic")
+        if mic == "off" and not state._mic_muted:
+            state._mic_muted = True
+            state.invalidate_local_wake()
+            if state.voice_service and state.voice_service.available:
+                state.voice_service.stop()
+            state._persist_mic_state()
+            state.logger.info("Scene %s: mic muted", req.scene)
+        elif (mic == "on" and state._mic_muted and
+              (not state.always_awake_enabled() or
+               (not state._mic_manual_override and getattr(state, "_hw_mic_switch_muted", None) is not True))):
+            state._mic_muted = False
+            state._mic_manual_override = False
+            state.start_voice_service("scene:mic-on")
+            # Mic is live again — drop a lingering privacy indicator flag (the
+            # scene paint already owns the strip look).
+            state._clear_mic_muted_led()
+            state._persist_mic_state()
+            state.logger.info("Scene %s: mic unmuted", req.scene)
 
-    # Speaker control
-    spk = preset.get("speaker")
-    if spk == "off" and not state._speaker_muted:
-        state._speaker_muted = True
-        if state.tts_service and state.tts_service.speaking:
-            state.tts_service.stop()
-        if state.music_service and state.music_service.playing:
-            state.music_service.stop()
-        state._persist_speaker_state()
-        state.logger.info("Scene %s: speaker muted", req.scene)
-    elif spk == "on" and state._speaker_muted:
-        state._speaker_muted = False
-        state._persist_speaker_state()
-        state.logger.info("Scene %s: speaker unmuted", req.scene)
+        # Speaker control
+        spk = preset.get("speaker")
+        if spk == "off" and not state._speaker_muted:
+            state._speaker_muted = True
+            if state.tts_service and state.tts_service.speaking:
+                state.tts_service.stop()
+            if state.music_service and state.music_service.playing:
+                state.music_service.stop()
+            try:
+                from hal.routes.music import _stop_video_if_active
+                _stop_video_if_active()
+            except Exception as exc:
+                state.logger.warning("Failed to stop video for scene: %s", exc)
+            state._persist_speaker_state()
+            state.logger.info("Scene %s: speaker muted", req.scene)
+        elif spk == "on" and state._speaker_muted and not state.always_awake_enabled():
+            state._speaker_muted = False
+            state._persist_speaker_state()
+            state.logger.info("Scene %s: speaker unmuted", req.scene)
 
     return {
         "status": "ok",
@@ -172,6 +200,7 @@ def activate_scene(req: SceneRequest):
 
 
 @router.post("/scene/off", response_model=StatusResponse)
+@state.serialized_audio_operation
 def deactivate_scene():
     """Deactivate current scene and return to idle state.
 
@@ -184,29 +213,32 @@ def deactivate_scene():
     state._save_user_led_state(None)
 
     # Release servo hold
-    if state.animation_service and state.animation_service._hold_mode:
+    if (state.animation_service and state.animation_service._hold_mode and
+            not (state.always_awake_enabled() and getattr(state.animation_service, "_hold_explicit", False))):
         state.animation_service._hold_mode = False
         state.animation_service._hold_explicit = False
         state.logger.info("Scene off: servo released")
 
-    # Re-enable camera
-    if state._camera_disabled:
-        state._auto_camera_on("scene:off")
+    if not state.always_awake_enabled():
+        # Re-enable camera
+        if state._camera_disabled:
+            state._auto_camera_on("scene:off")
 
-    # Unmute mic + restart voice pipeline
-    if state._mic_muted:
-        state._mic_muted = False
-        state._mic_manual_override = False
-        state.start_voice_service("scene:off")
-        state._clear_mic_muted_led()
-        state._persist_mic_state()
-        state.logger.info("Scene off: mic unmuted")
+        # Unmute mic + restart voice pipeline
+        if (state._mic_muted and (not state.always_awake_enabled() or
+                (not state._mic_manual_override and getattr(state, "_hw_mic_switch_muted", None) is not True))):
+            state._mic_muted = False
+            state._mic_manual_override = False
+            state.start_voice_service("scene:off")
+            state._clear_mic_muted_led()
+            state._persist_mic_state()
+            state.logger.info("Scene off: mic unmuted")
 
-    # Unmute speaker
-    if state._speaker_muted:
-        state._speaker_muted = False
-        state._persist_speaker_state()
-        state.logger.info("Scene off: speaker unmuted")
+        # Unmute speaker
+        if state._speaker_muted and not state.always_awake_enabled():
+            state._speaker_muted = False
+            state._persist_speaker_state()
+            state.logger.info("Scene off: speaker unmuted")
 
     # Settle the strip the same way every other release path does. This used to
     # paint the `idle` preset color unconditionally, from back when the resting

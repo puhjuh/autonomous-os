@@ -148,7 +148,7 @@ func (s *Service) resume() {
 func (s *Service) isPaused() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.paused || s.sleeping
+	return s.paused || (s.sleeping && !hal.AlwaysAwake())
 }
 
 // LockLED marks the LED as explicitly set by the user/agent so the ambient
@@ -192,8 +192,11 @@ func (s *Service) watchInteractions(ctx context.Context, eventCh <-chan domain.M
 				s.Pause()
 			// Emotion fired — check if sleepy to suppress ambient
 			case "hw_emotion":
+				if strings.Contains(evt.Summary, `"sleepy"`) && hal.AlwaysAwake() {
+					continue
+				}
 				s.Pause()
-				if strings.Contains(evt.Summary, `"sleepy"`) {
+				if strings.Contains(evt.Summary, `"sleepy"`) && !hal.AlwaysAwake() {
 					s.mu.Lock()
 					s.sleeping = true
 					s.mu.Unlock()
@@ -215,7 +218,7 @@ func (s *Service) watchInteractions(ctx context.Context, eventCh <-chan domain.M
 		case <-ticker.C:
 			// Check if enough quiet time has passed to resume
 			s.mu.Lock()
-			shouldResume := s.paused && !s.sleeping && !s.lastInteraction.IsZero() &&
+			shouldResume := s.paused && (!s.sleeping || hal.AlwaysAwake()) && !s.lastInteraction.IsZero() &&
 				time.Since(s.lastInteraction) > resumeDelay
 			s.mu.Unlock()
 			if shouldResume {

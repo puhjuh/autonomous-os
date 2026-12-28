@@ -1239,3 +1239,8 @@ agent realtime Gemini/OpenAI riêng biệt. Nếu không, Gemini mặc định c
 khi chưa có khóa. Việc này không tắt pipeline giọng nói thông thường. Kiểm tra
 micro trực tiếp sau nâng cấp đã chép đúng câu hỏi thời tiết, mở cổng đánh thức,
 nhận diện PJ và chuyển yêu cầu đến Claude.
+
+
+### Yêu cầu video YouTube có tên
+
+Khi thiết bị có khả năng hiển thị, yêu cầu đầy đủ như “play Gangnam Style on YouTube” hoặc “show the Gangnam Style video” được chuyển trực tiếp đến tìm kiếm video trên màn hình. Yêu cầu không có chủ đề, dùng đại từ, chứa URL, phủ định hoặc nhắm đến thiết bị khác không dùng đường tắt này mà tiếp tục theo xử lý hiện có. Phát video bất đồng bộ, vì vậy việc chấp nhận yêu cầu chưa chứng minh video đã bắt đầu.

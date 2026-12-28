@@ -176,7 +176,20 @@ Monitor → Camera → **Camera Settings** offers mounting rotation and flips. `
 
 Example patch: `{"rotation": 90, "hflip": false, "vflip": false}`. The rpicam decode loop applies rotation first, then flips in the rotated axes, before digital zoom and shared `last_response`. Tracking, perception, snapshots, and the preview all consume corrected pixels. Quarter turns (90°/270°) swap delivered width and height. LCD orientation is separate.
 
-Orientation persists with the other settings in `rpicam-controls.json`: `HAL_RPICAM_CONTROLS_PATH` overrides the path, otherwise `HAL_STATE_DIR/rpicam-controls.json` is used when configured, falling back to `${XDG_STATE_HOME:-~/.local/state}/lamp/rpicam-controls.json`. **Reset to Auto** (`{"reset": true}`) restores exposure, focus, and other automatic defaults including 30 fps, while retaining saved `rotation`, `hflip`, and `vflip`; an explicit patch can override those fields in the same request. Applying settings clears cached frames and requests a capture restart, without enabling a disabled camera.
+Orientation persists with the other settings in `rpicam-controls.json`: `HAL_RPICAM_CONTROLS_PATH` overrides the path, otherwise `HAL_STATE_DIR/rpicam-controls.json` is used when configured, falling back to `${XDG_STATE_HOME:-~/.local/state}/lamp/rpicam-controls.json`. **Reset to Auto** (`{"reset": true}`) restores exposure, focus, and other automatic defaults including 30 fps and a 0-second autofocus pause, while retaining saved `rotation`, `hflip`, and `vflip`; an explicit patch can override those fields in the same request. Applying settings clears cached frames and requests a capture restart, without enabling a disabled camera.
+
+## Pi CSI Autofocus Pause
+
+Monitor → Camera → **Camera Settings** includes an **Autofocus pause** slider. It sets `autofocus_interval_s`, a persisted integer from `0` to `30` seconds (default `0`), through the same controls API and **Apply** button.
+
+- With `autofocus_mode: "continuous"` and a pause of `0`, continuous autofocus remains active.
+- With a positive pause in continuous mode, capture starts with one autofocus scan. After that scan completes, successfully or unsuccessfully, the lens holds for the selected number of seconds before another scan begins. Scans never overlap, and refocusing does not restart video.
+- Manual and auto-on-start focus keep their existing behavior; the slider is disabled in those modes.
+- A capture restart, including one caused by a consumer changing capture fps, starts a new initial scan. Applying settings can therefore refocus before the next pause.
+
+The controls response advertises `autofocus_throttle_supported`. The paused-scan path uses the existing system-Python Picamera2 dependency to emit JPEG frames into the shared camera driver; orientation, zoom, preview, tracking, and perception keep consuming the same corrected frames. When this capability is unavailable, the slider is disabled and a positive `autofocus_interval_s` request is rejected before settings are persisted; no dependencies are installed automatically.
+
+Use live observation to check whether less frequent autofocus reduces bounding-box movement. The control alone does not establish that autofocus caused the movement.
 
 ## Digital Zoom
 
@@ -282,3 +295,19 @@ Both ISP watchdogs (freeze and color corruption) share one escalation ladder via
 - **Snapshot request while camera off**: Return 503 with message "Camera disabled". Agent handles gracefully.
 - **Multiple rapid triggers**: Debounce camera start/stop — don't restart if already starting. `camera_capture.start()` already handles "already started" case.
 - **Sound spike false positive loop**: After sound spike auto-on, if no face detected within 30s → auto-off again. Prevents camera staying on from random noise.
+
+
+### Head USB camera startup — 2026-10-26
+
+PJ identifies the installed camera as Arducam STARVIS 2, ASIN B0H3JS97RS. The Pi enumerates it as Sonix/Microdia 0c45:6360, serial SN0001, behind a Terminus 1a40:0101 hub at 480 Mbps. USB 3 connector shape does not establish SuperSpeed operation.
+
+The installed private `~/.config/lamp/hal.env` uses `HAL_SIM_CAMERA_DRIVER=host` and `HAL_CAMERA_DEVICE=/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0`, with 1280×720 capture. `lamp-boot.sh` waits up to 30 seconds for this identity, exports its basename as `HAL_CAMERA_NAME`, and exits on absence so the existing systemd failure policy retries after 5 seconds. CSI selection and installations without an explicit device retain their existing startup behavior. The enabled `lamp-stack.target` and user lingering start HAL without login. Manual camera-disable state remains respected.
+
+Linux host capture requests MJPEG after resolution selection, then 30 fps (or an explicit device FPS), on initial open and recovery. Raw YUYV previously negotiated 10 fps at 720p. macOS negotiation is unchanged. Service restart and live images were checked; a complete Pi power-cycle is still untested. Physical motor control remains off. Evidence: `/Users/peej/Documents/Projects/lamp/staging/usb-camera-2026-10-26/`.
+
+
+### Lamp USB camera A/B testing
+
+On the Pi's Linux host camera backend, USB discovery uses V4L2 capture-node symlinks (by-id first, by-path as fallback), ignoring metadata and platform codec nodes. Auto mode selects the most recently attached usable USB camera; selecting a camera explicitly keeps it selected until disconnected. A failed open/read is temporarily skipped and rediscovered on retry. Disconnecting clears the stale frame and the driver waits for an available camera without restarting HAL or switching to a virtual image. Orientation and zoom remain shared across all views. Different lenses may require new distance calibration; turn physical motor tracking off before swapping cameras.
+
+`GET /camera/devices` reports `supported`, `devices` (id, label, node), `selected` (null for Auto), and `active` (null until a fresh frame arrives). `POST /camera/devices` accepts {"id": null} or the ID of an attached camera. The OS Camera monitor and Motor dashboard use this same HAL selection. Selection is scoped to the running HAL process; Auto is the startup default.

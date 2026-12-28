@@ -787,3 +787,12 @@ A device with an admin password but no `llm_api_key` (for example, a Claude subs
 Set `LAMP_AMBIENT_MUMBLE=false` in the OS server environment to disable unsolicited idle self-talk while retaining ambient light and motion. HAL listening fillers are separate: set `HAL_BACKCHANNEL_FILLERS` to an empty string in the HAL environment. Restart the affected service after changing either setting.
 
 The HAL Deepgram streaming provider accepts `DEEPGRAM_MODEL` in its startup environment (for example, `nova-3`). Empty or unset values retain `flux-general-en`. Set `HAL_STT_PROVIDER=deepgram` to bypass an explicit local Whisper selection; the API key remains in the private OS configuration field `deepgram_api_key`. Nova-3 receives wake-word names as keyterms. Restart HAL after changing its environment.
+
+
+### Head USB camera startup — 2026-10-26
+
+PJ identifies the installed camera as Arducam STARVIS 2, ASIN B0H3JS97RS. The Pi enumerates it as Sonix/Microdia 0c45:6360, serial SN0001, behind a Terminus 1a40:0101 hub at 480 Mbps. USB 3 connector shape does not establish SuperSpeed operation.
+
+The installed private `~/.config/lamp/hal.env` uses `HAL_SIM_CAMERA_DRIVER=host` and `HAL_CAMERA_DEVICE=/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera_SN0001-video-index0`, with 1280×720 capture. `lamp-boot.sh` waits up to 30 seconds for this identity, exports its basename as `HAL_CAMERA_NAME`, and exits on absence so the existing systemd failure policy retries after 5 seconds. CSI selection and installations without an explicit device retain their existing startup behavior. The enabled `lamp-stack.target` and user lingering start HAL without login. Manual camera-disable state remains respected.
+
+Linux host capture requests MJPEG after resolution selection, then 30 fps (or an explicit device FPS), on initial open and recovery. Raw YUYV previously negotiated 10 fps at 720p. macOS negotiation is unchanged. Service restart and live images were checked; a complete Pi power-cycle is still untested. Physical motor control remains off. Evidence: `/Users/peej/Documents/Projects/lamp/staging/usb-camera-2026-10-26/`.

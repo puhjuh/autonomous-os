@@ -46,6 +46,29 @@ def get_camera_info():
     return _camera_info_payload()
 
 
+@router.get("/camera/devices")
+def get_camera_devices():
+    """List connected USB capture devices plus selected and active camera."""
+    cap = state.camera_capture
+    if cap is None or not callable(getattr(cap, "camera_devices", None)):
+        return {"supported": False, "devices": [], "selected": None, "active": None}
+    return cap.camera_devices()
+
+
+@router.post("/camera/devices")
+def set_camera_device(patch: dict):
+    """Select an enumerated camera, or null for automatic newest-device mode."""
+    cap = state.camera_capture
+    if cap is None or not callable(getattr(cap, "select_camera_device", None)):
+        raise HTTPException(400, "USB camera selection is unavailable")
+    if set(patch) != {"id"} or (patch["id"] is not None and not isinstance(patch["id"], str)):
+        raise HTTPException(422, "Expected id (an attached camera ID or null)")
+    try:
+        return cap.select_camera_device(patch["id"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @router.get("/camera/controls")
 def get_camera_controls():
     """Report available CSI camera controls and measured delivery telemetry."""
@@ -70,6 +93,43 @@ def set_camera_controls(patch: dict):
         raise HTTPException(500, "Could not save camera controls") from exc
 
 
+@router.get("/camera/mount")
+def get_camera_mount():
+    """Report the mount correction applied to the most recent USB frame."""
+    cap = state.camera_capture
+    angle = getattr(cap, "applied_mount", None)
+    stamp = getattr(cap, "last_frame_ts", 0.0) if angle is not None else 0.0
+    return {"rotation": angle, "frame": stamp}
+
+
+@router.get("/camera/uvc-exposure")
+def get_uvc_exposure():
+    """Read the active USB camera's real exposure control."""
+    node = getattr(state.camera_capture, "active_video_device", None)
+    if not node:
+        return {"supported": False}
+    from hal.drivers.camera.uvc_exposure import read_exposure
+    try:
+        return read_exposure(node)
+    except OSError:
+        return {"supported": False}
+
+
+@router.post("/camera/uvc-exposure")
+def set_uvc_exposure(patch: dict):
+    """Apply manual exposure or return the active USB camera to auto."""
+    node = getattr(state.camera_capture, "active_video_device", None)
+    if not node:
+        raise HTTPException(400, "USB camera exposure is not available")
+    from hal.drivers.camera.uvc_exposure import set_exposure
+    try:
+        return set_exposure(node, patch)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 @router.post("/camera/zoom", response_model=CameraInfoResponse)
 def set_camera_zoom(req: CameraZoomRequest):
     """Set digital zoom factor (1.0 = no zoom, applies to all frame consumers).
@@ -91,6 +151,10 @@ def disable_camera():
     if not state.camera_capture:
         raise HTTPException(503, "Camera not available")
     if state._camera_disabled:
+        # An explicit disable owns an already scene-disabled camera too.
+        if state.always_awake_enabled() and not state._camera_manual_override:
+            state._camera_manual_override = True
+            state._persist_camera_state()
         return {"status": "already_disabled"}
     state._camera_disabled = True
     state._camera_manual_override = True
@@ -237,6 +301,11 @@ def camera_stream():
                     if bbox:
                         x, y, w, h = bbox
                         cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                        cv2.circle(frame, (round(x + w / 2), round(y + h / 2)),
+                                   7, (0, 255, 0), 2)
+                        fh, fw = frame.shape[:2]
+                        cv2.drawMarker(frame, (fw // 2, fh // 2), (255, 255, 255),
+                                       cv2.MARKER_CROSS, 24, 2)
                         label = ts.get("target") or "tracking"
                         cv2.putText(frame, label, (x, y - 8),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)

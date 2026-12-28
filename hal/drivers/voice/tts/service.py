@@ -21,6 +21,7 @@ from typing import Optional
 import numpy as np
 
 from hal.drivers.voice import aec
+from hal.drivers.voice.quiet_replies import speech_suppressed
 from hal.drivers.voice.tts.backend import (
     TTSBackend,
     TTS_SAMPLE_RATE,
@@ -276,6 +277,7 @@ class TTSService:
         # generated this audio, it already knows). _native_src_rate = the model's
         # output rate, resampled to the device stream rate per frame.
         self._native_mode: bool = False
+        self._native_quiet: bool = False
         self._native_src_rate: int = 0
 
         # Whether the CURRENT speech should be fed back to the realtime voice
@@ -668,11 +670,57 @@ class TTSService:
         except Exception:
             return False
 
+    @staticmethod
+    def _speech_suppressed() -> bool:
+        return speech_suppressed()
+
+    def play_voice_cue(self, kind: str) -> bool:
+        """Play a brief nonverbal cue on the existing stream, without waiting for it.
+
+        The caller runs this method on a worker and checks video/music activity.
+        Busy, muted, unavailable or invalid requests are skipped, not queued.
+        """
+        if kind not in ('listening', 'thinking') or self._speaker_muted():
+            return False
+        if self._np is None or self._sd is None or self.speaking:
+            return False
+        if not self._stream_lock.acquire(blocking=False):
+            return False
+        try:
+            rate = self._device_rate or TTS_SAMPLE_RATE
+            # A short rising two-note chime means ready to listen; a single
+            # lower note means the request is being processed.  Generate both
+            # directly into the same audio stream used by the OS.
+            notes = (784.0, 1046.5) if kind == 'listening' else (698.5,)
+            note_duration = .080 if kind == 'listening' else .085
+            count = max(1, int(rate * note_duration))
+            note_time = self._np.arange(count, dtype=self._np.float32) / rate
+            # Each note has its own attack and decay to prevent a click at the join.
+            envelope = self._np.minimum(1., note_time / .008) * self._np.exp(-note_time * 30.)
+            gain = max(0., min(.24, .12 * float(getattr(self._backend, 'volume_boost', 1.))))
+            samples = self._np.concatenate([
+                gain * envelope * self._np.sin(2 * self._np.pi * frequency * note_time)
+                for frequency in notes
+            ]).astype(self._np.float32).reshape(-1, 1)
+            # The existing watched stream feeds the speaker reference to AEC.
+            # Do not gate or pause microphone capture while the chime plays.
+            self._ensure_stream(rate).write(samples)
+            return True
+        except Exception:
+            logger.exception("Voice cue playback failed")
+            return False
+        finally:
+            self._stream_lock.release()
+
     def speak(self, text: str, interruptible: bool = False, realtime_feedback: bool = False) -> bool:
         """Synthesize and play text. Returns True if started, False if busy or unavailable.
         If interruptible=True, a subsequent speak() call can stop this one.
         realtime_feedback=True feeds this text to the realtime agent on completion
         (agent replies only — see _realtime_feedback)."""
+        if self._speech_suppressed():
+            self._report_unspoken_reply(text, realtime_feedback)
+            return False
+
         if not self.available:
             logger.warning("TTS not available")
             return False
@@ -772,6 +820,10 @@ class TTSService:
         Returns True if the request was accepted (playing or queued); False
         if TTS is unavailable.
         """
+        if self._speech_suppressed():
+            self._report_unspoken_reply(text, realtime_feedback)
+            return False
+
         if not self.available:
             logger.warning("TTS not available")
             return False
@@ -980,6 +1032,10 @@ class TTSService:
         the speaker, bypassing synthesis. Honors speaker mute and busy state.
         Pair with native_play_frame() then native_play_end(). Returns False if it
         can't start (unavailable / muted / busy)."""
+        if self._speech_suppressed():
+            self._native_quiet = True
+            return True
+
         if not self.available or self._sd is None:
             return False
         if self._speaker_muted():
@@ -1003,6 +1059,8 @@ class TTSService:
     def native_play_frame(self, frame) -> bool:
         """Write one float32 mono frame (resampled to the device stream rate).
         Returns False once playback is stopped/interrupted — caller should stop."""
+        if self._native_quiet:
+            return True
         if not self._speaking or self._stop_event.is_set():
             return False
         np = self._np
@@ -1035,6 +1093,9 @@ class TTSService:
         STT echo cancellation. Fires on_speak_end (LED restore) but keeps
         native_mode True across it so the realtime feedback hook skips re-feeding
         the model its own words."""
+        if self._native_quiet:
+            self._native_quiet = False
+            return
         self._speaking = False
         self._interruptible = False
         if transcript:
@@ -1574,6 +1635,10 @@ class TTSService:
         then play. prerender=True skips playback (warmup-only).
         realtime_feedback=True feeds this text to the realtime agent on
         completion (agent replies only)."""
+        if not prerender and self._speech_suppressed():
+            self._report_unspoken_reply(text, realtime_feedback)
+            return False
+
         if not self.available:
             logger.warning("TTS not available (cached path)")
             return False

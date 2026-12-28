@@ -1,0 +1,7 @@
+# Face following
+
+The motor worker loads `robots/lamp/face_follow_intent.py` from the sibling autonomous-os checkout once per session. The policy receives a timestamped detection and returns normalized elevation and reach. It performs no device or network I/O.
+
+M3 pans horizontally. M5 adjusts elevation. M1 changes reach relative to the starting pose. Hold your normal distance for three stable captures. A smaller apparent face brings the lamp forward and a larger one pulls it back. Starting at minimum prevents further retraction. Size varies with head orientation and between people, so this is an estimate of distance. The worker selects the largest valid face each frame, using proximity to the prior detection to break ties. The initial scale persists until the session ends.
+
+Adjust the noise band, shape tolerance and logarithmic reach gain in FaceIntent. The dashboard stores a speed ceiling and a quadratic rise time per arm. The default ceiling is 1,000 RPM, selectable up to 1,330 RPM. The camera requests at most 12 detections per second. The ring and signed face offsets use the frame consumed by the motor worker. Both axes use a quadratic ease-out curve u(2 − u) and stop within one quarter of the configured start threshold. Effective commands depend on error, remaining travel and braking room. Unusable frames pause tracking. The motor worker retains the travel marks, feedback checks and stop handling.

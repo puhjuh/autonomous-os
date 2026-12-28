@@ -4,6 +4,9 @@ import { S } from "./styles";
 import { hwUrl } from "@/lib/api";
 import { HW } from "./types";
 import { CameraControls } from "./CameraControls";
+import { CameraDeviceSelector } from "./CameraDeviceSelector";
+import { TrackingControls } from "./TrackingControls";
+import { MotorTracking } from "./MotorTracking";
 
 interface TrackStatus {
   tracking: boolean;
@@ -213,6 +216,8 @@ export function CameraSection({
             </div>
           </div>
 
+          <CameraDeviceSelector />
+
           {/* Digital zoom — applies to capture loop, so sensing/tracker see it too.
               Use to focus on a small subject (e.g. laptop screen on a video call).
               Side effect: zoom > 1 narrows FOV for face recog / motion / pose. */}
@@ -348,7 +353,7 @@ export function CameraSection({
                 display: "flex", flexDirection: "column", gap: 4,
               }}>
                 <span>target: <strong>{track.target}</strong></span>
-                <span>conf: {track.confidence?.toFixed(3) ?? "?"}</span>
+                <span title="Tracker lock quality; separate from the face detector threshold">Tracking confidence: {track.confidence?.toFixed(3) ?? "?"}</span>
                 {track.bbox && <span style={{ fontSize: 10 }}>bbox: [{track.bbox.join(", ")}]</span>}
                 <button
                   onClick={fetchTrackStatus}
@@ -363,6 +368,8 @@ export function CameraSection({
           </div>
         </div>
       </div>
+      <MotorTracking />
+      <TrackingControls />
       <CameraControls onApplied={() => { setStreamError(false); setStreamEpoch((epoch) => epoch + 1); }} />
     </div>
   );
